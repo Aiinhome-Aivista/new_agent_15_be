@@ -6,10 +6,12 @@ BranchPRAgent can route commits to the correct repository.
 Can receive QA feedback for rework cycles.
 """
 import os
+import re
 import json
 import logging
 from app.agents.base_agent import BaseAgent, AgentResult
 from app.services.llm_service import LLMService
+from app.utils.json_utils import parse_llm_json
 
 
 DEVELOPER_PROMPT_TEMPLATE = """You are a senior full-stack software engineer.
@@ -297,6 +299,10 @@ class DeveloperAgent(BaseAgent):
             except Exception as read_err:
                 self.logger.warning(f"[DeveloperAgent] Could not read full target file {rel_file}: {read_err}")
 
+        repo_contracts = impl_map.get('repo_contracts', '')
+        if repo_contracts:
+            existing_code_section = f"REPOSITORY TREE & API/EXPORT CONTRACTS:\n{repo_contracts}\n\n{existing_code_section}".strip()
+
         if full_target_sections:
             existing_code_section += (
                 "\n\nFULL CURRENT TARGET FILES (READ DIRECTLY FROM WORKSPACE — PRESERVE ALL UNRELATED EXISTING CODE):\n"
@@ -384,24 +390,33 @@ class DeveloperAgent(BaseAgent):
             llm_response = LLMService.generate_response(
                 prompt=prompt,
                 system_instruction="You are a senior software developer. Respond ONLY with valid JSON.",
-                agent_name="Developer"
+                agent_name="Developer",
+                expect_json=True
             )
 
-            import json
-            llm_response = llm_response.strip()
-            if llm_response.startswith("```"):
-                llm_response = llm_response.split("```")[1]
-                if llm_response.startswith("json"):
-                    llm_response = llm_response[4:]
-
-            parsed = json.loads(llm_response)
+            try:
+                parsed = parse_llm_json(llm_response)
+            except ValueError as parse_err:
+                self.logger.warning(f"[DeveloperAgent] Initial JSON parse failed ({parse_err}); attempting 1-shot JSON repair...")
+                repair_prompt = (
+                    "Fix the syntax of the following invalid JSON so that it is strictly valid JSON "
+                    "matching the required schema (summary, pr_descriptions, changes, total_files_changed, ready_for_validation). "
+                    "Do NOT remove or truncate any code in `full_content`. Respond ONLY with valid JSON:\n\n"
+                    f"{llm_response}"
+                )
+                repaired_response = LLMService.generate_response(
+                    prompt=repair_prompt,
+                    system_instruction="You are a strict JSON syntax repair tool. Respond ONLY with valid JSON.",
+                    agent_name="Developer",
+                    expect_json=True
+                )
+                parsed = parse_llm_json(repaired_response)
 
             summary = parsed.get('summary', '')
             pr_descriptions = parsed.get('pr_descriptions', {})
             changes = parsed.get('changes', [])
 
             # Write changes to the correct repo directory (multi-repo routing)
-            import os, re
             repo_dir_map = impl_map.get('repo_dir_map', {}) or context.get('repo_dir_map', {}) or {}
             primary_repo_dir = impl_map.get('repo_dir') or context.get('workspace_dir')
             dir_to_repo_name = {os.path.normpath(v): k for k, v in repo_dir_map.items() if v}

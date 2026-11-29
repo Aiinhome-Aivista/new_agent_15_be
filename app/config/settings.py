@@ -31,6 +31,8 @@ class Config:
     # Primary Gemini key (used as fallback)
     GEMINI_API_KEY  = os.getenv("GEMINI_API_KEY")
     GEMINI_MODEL    = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
+    GEMINI_DEVELOPER_MODEL = os.getenv("GEMINI_DEVELOPER_MODEL", "")
+    GEMINI_VALIDATOR_MODEL = os.getenv("GEMINI_VALIDATOR_MODEL", "")
 
     # Per-agent dedicated keys (KEY_1..KEY_5)
     # If a key is empty, the rotation pool falls back to GEMINI_API_KEY

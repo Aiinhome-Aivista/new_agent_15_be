@@ -93,6 +93,8 @@ class LLMService:
         system_instruction: str | None = None,
         provider_override: str | None = None,
         agent_name: str | None = None,
+        expect_json: bool = False,
+        temperature: float | None = None,
     ) -> str:
         """
         Route the prompt to the appropriate LLM provider.
@@ -103,7 +105,13 @@ class LLMService:
             provider_override:  Force a specific provider (overrides config).
             agent_name:         Name of the calling agent (e.g. 'Developer').
                                 Used to select the dedicated Gemini key.
+            expect_json:        When True (or when system_instruction demands JSON),
+                                requests structured JSON output from supported providers.
+            temperature:        Optional sampling temperature override.
         """
+        if not expect_json and system_instruction and "valid json" in system_instruction.lower():
+            expect_json = True
+
         provider = (
             provider_override
             or current_app.config.get("LLM_PROVIDER", "gemini")
@@ -111,7 +119,13 @@ class LLMService:
 
         if provider == "gemini":
             try:
-                return LLMService._call_gemini(prompt, system_instruction, agent_name)
+                return LLMService._call_gemini(
+                    prompt,
+                    system_instruction,
+                    agent_name,
+                    expect_json=expect_json,
+                    temperature=temperature,
+                )
             except Exception as e:
                 # If Gemini fails, check if local/custom LLM endpoint is available as fallback
                 local_url = current_app.config.get("LLM_API_URL")
@@ -136,16 +150,32 @@ class LLMService:
         prompt: str,
         system_instruction: str | None = None,
         agent_name: str | None = None,
+        expect_json: bool = False,
+        temperature: float | None = None,
     ) -> str:
         config = current_app.config
         api_key = _get_gemini_key(config, agent_name)
 
         genai.configure(api_key=api_key)
         preferred_model = config.get("GEMINI_MODEL", "gemini-3.1-flash-lite")
+        if agent_name == "Developer" and config.get("GEMINI_DEVELOPER_MODEL"):
+            preferred_model = config.get("GEMINI_DEVELOPER_MODEL").strip()
+        elif agent_name == "Validator" and config.get("GEMINI_VALIDATOR_MODEL"):
+            preferred_model = config.get("GEMINI_VALIDATOR_MODEL").strip()
 
         kwargs = {}
         if system_instruction:
             kwargs["system_instruction"] = system_instruction
+
+        base_timeout = int(config.get("LLM_TIMEOUT", 120) or 120)
+        request_timeout = max(base_timeout, 180) if agent_name in ("Developer", "RepoAnalysis") else max(base_timeout, 90)
+
+        gen_config = {}
+        if expect_json:
+            gen_config["response_mime_type"] = "application/json"
+            gen_config["temperature"] = 0.1 if temperature is None else temperature
+        elif temperature is not None:
+            gen_config["temperature"] = temperature
 
         candidate_models = [
             preferred_model,
@@ -169,7 +199,27 @@ class LLMService:
         for m_name in models_to_try:
             try:
                 model = genai.GenerativeModel(m_name, **kwargs)
-                response = model.generate_content(prompt, request_options={'timeout': 60})
+                try:
+                    if gen_config:
+                        response = model.generate_content(
+                            prompt,
+                            generation_config=gen_config,
+                            request_options={'timeout': request_timeout}
+                        )
+                    else:
+                        response = model.generate_content(
+                            prompt,
+                            request_options={'timeout': request_timeout}
+                        )
+                except Exception as cfg_err:
+                    # Fallback without response_mime_type if a specific model rejects JSON mime config
+                    if gen_config and "response_mime_type" in str(cfg_err).lower():
+                        response = model.generate_content(
+                            prompt,
+                            request_options={'timeout': request_timeout}
+                        )
+                    else:
+                        raise
                 return response.text
             except Exception as e:
                 last_error = e
