@@ -529,15 +529,32 @@ class Orchestrator:
                     or workspace_dir
                 )
                 changes = developer_output.get('changes', [])
-                if overlay_col and active_repo_dir and changes:
-                    reindex_res = rag_svc.record_workflow_changes(overlay_col, active_repo_dir, changes)
+                if overlay_col and changes:
+                    total_updated = 0
+                    total_tombstoned = 0
+                    if repo_dir_map:
+                        grouped = {}
+                        for ch in changes:
+                            t_repo = (ch.get('target_repo') or '').strip()
+                            r_dir = repo_dir_map.get(t_repo) if t_repo in repo_dir_map else active_repo_dir
+                            if r_dir:
+                                grouped.setdefault(r_dir, []).append(ch)
+                        for r_dir, r_changes in grouped.items():
+                            res = rag_svc.record_workflow_changes(overlay_col, r_dir, r_changes)
+                            total_updated += len(res.get("updated_files", []))
+                            total_tombstoned += len(res.get("tombstoned_files", []))
+                    elif active_repo_dir:
+                        res = rag_svc.record_workflow_changes(overlay_col, active_repo_dir, changes)
+                        total_updated += len(res.get("updated_files", []))
+                        total_tombstoned += len(res.get("tombstoned_files", []))
+
                     log_event(
                         story_id=story_id or 0, workflow_id=workflow_id,
                         agent='Developer', level='info',
-                        message=f'⚡ Changed Files Re-indexed into Overlay ({len(reindex_res.get("updated_files", []))} file(s) updated, {len(reindex_res.get("tombstoned_files", []))} deleted)',
+                        message=f'⚡ Changed Files Re-indexed into Overlay ({total_updated} file(s) updated, {total_tombstoned} deleted)',
                         detail=f'Collection: {overlay_col.name}'
                     )
-                    logger.info(f"[Orchestrator] Changed files re-indexed into {overlay_col.name}: {reindex_res}")
+                    logger.info(f"[Orchestrator] Changed files re-indexed into {overlay_col.name}: updated={total_updated}, tombstoned={total_tombstoned}")
             except Exception as rag_err:
                 logger.warning(f"[Orchestrator] Failed to re-index changed files into workflow overlay: {rag_err}")
 
@@ -556,6 +573,7 @@ class Orchestrator:
                 'qa_feedback': validator_qa_feedback,   # ← NEW: rework QA context
                 'workflow_id': workflow_id,
                 'workspace_dir': workspace_dir,
+                'repo_dir_map': repo_dir_map,
             }, workflow_id=workflow_id, step_record=step_val)
 
             results[f'validator_loop_{loop_count}'] = val_result.output
@@ -587,21 +605,36 @@ class Orchestrator:
 
         if not validation_passed:
             changes = developer_output.get('changes', []) if developer_output else []
-            if changes:
+            last_val_out = results.get(f'validator_loop_{loop_count}', {}) or {}
+            det_failed = last_val_out.get('deterministic_passed') is False
+            strict_gate = bool(config.get('STRICT_VALIDATOR_GATE', False))
+            if changes and not (strict_gate and det_failed):
                 logger.info(f"[Orchestrator] Self-correction completed {loop_count} iterations with {len(changes)} code change(s). Forwarding to real PR and QA-TESTING for human verification.")
                 validation_passed = True
+                if det_failed and isinstance(developer_output, dict):
+                    det_errs = last_val_out.get('deterministic_errors') or []
+                    developer_output['summary'] = (
+                        (developer_output.get('summary') or '')
+                        + "\n\n⚠️ Deterministic Check Warnings (Requires QA Verification):\n"
+                        + "\n".join(f"- {e}" for e in det_errs)
+                    ).strip()
                 self._record_metric(workflow_id, story_id, 'acceptance_criteria_coverage', 0.9,
                                      f'Completed {loop_count} iterations with code changes, forwarded to QA review')
                 self._record_metric(workflow_id, story_id, 'loop_iterations', float(loop_count))
                 log_event(story_id=story_id or 0, workflow_id=workflow_id,
                           agent='Validator', level='warning',
-                          message=f'⚠️ Max self-correction iterations ({loop_count}/{self.max_loops}) reached with {len(changes)} change(s) — proceeding to PR for QA review')
+                          message=f'⚠️ Max self-correction iterations ({loop_count}/{self.max_loops}) reached with {len(changes)} change(s) — proceeding to PR for QA review',
+                          detail=str(last_val_out.get('deterministic_errors') or '')[:300])
             else:
                 logger.warning(f"[Orchestrator] Max loop iterations ({self.max_loops}) reached without code or validation pass.")
                 self._record_metric(workflow_id, story_id, 'acceptance_criteria_coverage', 0.0,
                                      f'Failed after {self.max_loops} iterations')
                 self._update_workflow_status(workflow, 'Failed', 'Validator')
-                val_err = f"Max loop iterations ({self.max_loops}) reached without changes. Human review required."
+                val_err = (
+                    f"Deterministic validation failed after {self.max_loops} iterations: {last_val_out.get('deterministic_errors')}"
+                    if (strict_gate and det_failed)
+                    else f"Max loop iterations ({self.max_loops}) reached without changes. Human review required."
+                )
                 self._handle_pipeline_failure(workflow, story, context_story, config,
                                               workflow_id, story_id, f'Validator (after {self.max_loops} iterations)', val_err,
                                               workspace_dir=workspace_dir, target_branch=target_branch)

@@ -1,9 +1,16 @@
 """
 ValidatorAgent — Step 4
-Independently reviews Developer Agent output against the original acceptance criteria.
-Drives the self-correction loop.
+Independently reviews Developer Agent output against the original acceptance criteria
+using both deterministic code checks (syntax, JSON, relative imports, runnable tests/builds)
+and LLM review. Drives the self-correction loop.
 """
+import ast
+import json
 import os
+import re
+import shutil
+import subprocess
+import sys
 from app.agents.base_agent import BaseAgent, AgentResult
 from app.services.llm_service import LLMService
 
@@ -18,11 +25,15 @@ Summary: {dev_summary}
 Changes Made:
 {changes_list}
 
+DETERMINISTIC VERIFICATION REPORT:
+{deterministic_report}
+
 GUIDANCE FOR VALIDATION:
 1. Verify whether the new functionality requested in the story acceptance criteria has been completely and correctly implemented in the code.
-2. PRESERVATION & REGRESSION: Verify that preexisting endpoints, routes, methods, and functions were NOT deleted, truncated, or broken. If a new API was requested, verify that existing APIs remain untouched.
-3. Automated Tests: Confirm that appropriate automated test cases covering valid, invalid, and edge cases are included.
-4. If all Acceptance Criteria are met, code preservation is upheld, and tests are present, mark `passed: true`. Otherwise mark `passed: false` and provide clear, actionable feedback.
+2. PRESERVATION & REGRESSION: Verify that preexisting endpoints, routes, methods, and functions were NOT deleted, truncated, or broken. Pay special attention to any preservation warnings above.
+3. Automated Tests: Confirm that appropriate automated test cases covering valid, invalid, and edge cases are included when backend/logic changes are made.
+4. DETERMINISTIC CHECKS: If the deterministic report above shows any syntax error, missing file, broken relative import, or test/build failure, you MUST mark `passed: false` and include the fix instructions in `feedback_for_developer`.
+5. If all Acceptance Criteria are met, deterministic checks pass, code preservation is upheld, and tests are present, mark `passed: true`. Otherwise mark `passed: false` and provide clear, actionable feedback.
 
 Respond in this exact JSON format:
 {{
@@ -44,6 +55,259 @@ Respond in this exact JSON format:
 Respond ONLY with the JSON object."""
 
 
+def _resolve_repo_dir(change: dict, repo_dir_map: dict, default_repo_dir: str) -> str:
+    """Resolve the local workspace repository directory for a change entry."""
+    target_repo = (change.get('target_repo') or '').strip()
+    if target_repo and repo_dir_map:
+        if target_repo in repo_dir_map:
+            return repo_dir_map[target_repo]
+        t_low = target_repo.lower()
+        for r_name, r_dir in repo_dir_map.items():
+            if t_low == r_name.lower() or t_low in r_name.lower() or r_name.lower() in t_low:
+                return r_dir
+    return default_repo_dir or ''
+
+
+def _resolve_js_relative_import(base_file: str, import_spec: str) -> bool:
+    """Return True if a relative JS/TS/CSS/JSON import resolves to a file on disk."""
+    base_dir = os.path.dirname(base_file)
+    candidate = os.path.normpath(os.path.join(base_dir, import_spec))
+    if os.path.isfile(candidate):
+        return True
+    for ext in ('.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.json', '.css'):
+        if os.path.isfile(candidate + ext):
+            return True
+    for idx in ('index.js', 'index.jsx', 'index.ts', 'index.tsx'):
+        if os.path.isfile(os.path.join(candidate, idx)):
+            return True
+    return False
+
+
+def _run_deterministic_checks(changes: list, developer_output: dict, repo_dir_map: dict, default_repo_dir: str, logger) -> dict:
+    """
+    Execute fast, deterministic verification on changed files in the workspace:
+      1. Disk existence / deletion check
+      2. Python AST syntax check
+      3. JSON validity check
+      4. JS/JSX/TS/TSX relative import resolution check
+      5. Preservation warnings surfaced from DeveloperAgent
+      6. Conditional pytest execution (when pytest & tests/ are present)
+      7. Conditional frontend build check (when package.json + node_modules are present)
+    """
+    errors = []
+    warnings = []
+    info_lines = []
+    disk_verified_count = 0
+
+    for w in (developer_output.get('preservation_warnings') or []):
+        warnings.append(f"Preservation warning: {w}")
+
+    touched_py_repos = set()
+    touched_js_repos = set()
+
+    for c in changes:
+        rf = (c.get('file') or '').strip()
+        if not rf:
+            continue
+        action = (c.get('action') or 'modify').lower()
+        repo_dir = _resolve_repo_dir(c, repo_dir_map, default_repo_dir)
+        if not repo_dir or not os.path.isdir(repo_dir):
+            continue
+
+        abs_path = os.path.join(repo_dir, rf.replace('/', os.sep))
+        if action == 'delete':
+            if os.path.exists(abs_path):
+                errors.append(f"File '{rf}' marked for deletion still exists on disk.")
+            continue
+
+        if not os.path.isfile(abs_path):
+            errors.append(f"Changed file '{rf}' was not written to disk at '{repo_dir}'.")
+            continue
+
+        disk_verified_count += 1
+        try:
+            with open(abs_path, 'r', encoding='utf-8', errors='replace') as fh:
+                content = fh.read()
+        except Exception as read_err:
+            errors.append(f"Could not read '{rf}': {read_err}")
+            continue
+
+        lower_rf = rf.lower()
+        if lower_rf.endswith('.py'):
+            touched_py_repos.add(repo_dir)
+            try:
+                ast.parse(content, filename=rf)
+            except SyntaxError as syn_err:
+                errors.append(
+                    f"Python SyntaxError in '{rf}' at line {syn_err.lineno}: {syn_err.msg}"
+                )
+        elif lower_rf.endswith('.json'):
+            try:
+                json.loads(content)
+            except json.JSONDecodeError as json_err:
+                errors.append(
+                    f"Invalid JSON in '{rf}' at line {json_err.lineno}: {json_err.msg}"
+                )
+        elif lower_rf.endswith(('.js', '.jsx', '.ts', '.tsx', '.mjs')):
+            touched_js_repos.add(repo_dir)
+            rel_imports = re.findall(
+                r'''(?:import\s+[^'"]*?from\s+|import\s*\(\s*|require\s*\(\s*)['"](\.[^'"]+)['"]''',
+                content
+            )
+            for spec in rel_imports:
+                clean_spec = spec.split('?', 1)[0]
+                if not _resolve_js_relative_import(abs_path, clean_spec):
+                    errors.append(
+                        f"Broken relative import '{spec}' in '{rf}' (target file does not exist on disk)."
+                    )
+
+    if disk_verified_count:
+        info_lines.append(f"Verified {disk_verified_count} changed file(s) exist on disk.")
+
+    # ── Conditional pytest execution per touched Python repo ──
+    for py_repo in sorted(touched_py_repos):
+        tests_dir = os.path.join(py_repo, 'tests')
+        if not os.path.isdir(tests_dir):
+            continue
+        venv_py = os.path.join(py_repo, 'venv', 'Scripts', 'python.exe')
+        if not os.path.isfile(venv_py):
+            venv_py = os.path.join(py_repo, 'venv', 'bin', 'python')
+        has_local_venv = os.path.isfile(venv_py)
+
+        cmd = None
+        if has_local_venv:
+            cmd = [venv_py, '-m', 'pytest', '-q', '--tb=short']
+        elif shutil.which('pytest'):
+            cmd = [shutil.which('pytest'), '-q', '--tb=short']
+        else:
+            try:
+                import pytest as _pytest_mod  # noqa: F401
+                cmd = [sys.executable, '-m', 'pytest', '-q', '--tb=short']
+            except ImportError:
+                cmd = None
+
+        if not cmd:
+            info_lines.append(f"Pytest skipped in '{os.path.basename(py_repo)}' (pytest not installed).")
+            continue
+
+        try:
+            proc = subprocess.run(
+                cmd, cwd=py_repo, capture_output=True, text=True, timeout=45
+            )
+            combined_out = ((proc.stdout or '') + '\n' + (proc.stderr or '')).strip()
+            if proc.returncode == 0:
+                info_lines.append(f"Pytest PASSED in '{os.path.basename(py_repo)}'.")
+            else:
+                # If running without repo's own venv and failing only due to missing 3rd-party pkg, warn instead of false-fail
+                missing_pkg_match = re.search(r"No module named ['\"]([^'\"]+)['\"]", combined_out)
+                if not has_local_venv and missing_pkg_match:
+                    mod_name = missing_pkg_match.group(1).split('.')[0]
+                    if mod_name not in ('app', 'src', 'tests'):
+                        warnings.append(
+                            f"Pytest skipped in '{os.path.basename(py_repo)}': dependency '{mod_name}' not installed in workspace."
+                        )
+                        continue
+                errors.append(
+                    f"Pytest FAILED in '{os.path.basename(py_repo)}':\n{combined_out[-1200:]}"
+                )
+        except subprocess.TimeoutExpired:
+            warnings.append(f"Pytest timed out after 45s in '{os.path.basename(py_repo)}'.")
+        except Exception as pt_err:
+            logger.warning(f"[ValidatorAgent] Pytest execution error: {pt_err}")
+
+    # ── Conditional frontend build check when node_modules exists ──
+    for js_repo in sorted(touched_js_repos):
+        pkg_json_path = os.path.join(js_repo, 'package.json')
+        node_modules_dir = os.path.join(js_repo, 'node_modules')
+        if not (os.path.isfile(pkg_json_path) and os.path.isdir(node_modules_dir)):
+            continue
+        try:
+            with open(pkg_json_path, 'r', encoding='utf-8') as pf:
+                pkg_data = json.load(pf)
+            if 'build' not in (pkg_data.get('scripts') or {}):
+                continue
+            proc = subprocess.run(
+                ['npm', 'run', 'build'],
+                cwd=js_repo,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                shell=(os.name == 'nt')
+            )
+            combined_out = ((proc.stdout or '') + '\n' + (proc.stderr or '')).strip()
+            if proc.returncode == 0:
+                info_lines.append(f"Frontend build (`npm run build`) PASSED in '{os.path.basename(js_repo)}'.")
+            else:
+                errors.append(
+                    f"Frontend build (`npm run build`) FAILED in '{os.path.basename(js_repo)}':\n{combined_out[-1200:]}"
+                )
+        except subprocess.TimeoutExpired:
+            warnings.append(f"Frontend build timed out after 60s in '{os.path.basename(js_repo)}'.")
+        except Exception as nb_err:
+            logger.warning(f"[ValidatorAgent] Frontend build check error: {nb_err}")
+
+    passed = len(errors) == 0
+    report_parts = []
+    if errors:
+        report_parts.append("ERRORS:\n" + "\n".join(f"- {e}" for e in errors))
+    if warnings:
+        report_parts.append("WARNINGS:\n" + "\n".join(f"- {w}" for w in warnings))
+    if info_lines:
+        report_parts.append("CHECKS:\n" + "\n".join(f"- {i}" for i in info_lines))
+    if not report_parts:
+        report_parts.append("No deterministic errors detected.")
+
+    return {
+        "passed": passed,
+        "errors": errors,
+        "warnings": warnings,
+        "disk_verified_count": disk_verified_count,
+        "summary": "\n".join(report_parts),
+    }
+
+
+def _build_changes_for_prompt(changes: list, repo_dir_map: dict, default_repo_dir: str) -> str:
+    """Build detailed diff/code context for Validator LLM instead of truncating at 600 chars."""
+    blocks = []
+    for c in changes:
+        rf = c.get('file', 'unknown')
+        action = c.get('action', 'modify')
+        desc = c.get('description', '')
+        repo_dir = _resolve_repo_dir(c, repo_dir_map, default_repo_dir)
+        code_view = ''
+
+        if repo_dir and os.path.isdir(repo_dir) and rf and rf != 'unknown':
+            try:
+                diff_proc = subprocess.run(
+                    ['git', 'diff', '--', rf],
+                    cwd=repo_dir, capture_output=True, text=True, timeout=10
+                )
+                if diff_proc.returncode == 0 and diff_proc.stdout.strip():
+                    code_view = diff_proc.stdout.strip()[:4000]
+            except Exception:
+                pass
+
+            if not code_view:
+                abs_path = os.path.join(repo_dir, rf.replace('/', os.sep))
+                if os.path.isfile(abs_path):
+                    try:
+                        with open(abs_path, 'r', encoding='utf-8', errors='replace') as fh:
+                            code_view = fh.read()[:4000]
+                    except Exception:
+                        pass
+
+        if not code_view:
+            code_view = (c.get('full_content') or c.get('code_snippet') or '')[:4000]
+
+        blocks.append(
+            f"- File: {rf} (target_repo={c.get('target_repo', 'default')})\n"
+            f"  Action: {action}\n"
+            f"  Description: {desc}\n"
+            f"  Diff / Code:\n{code_view}"
+        )
+    return "\n".join(blocks) or "No changes provided."
+
+
 class ValidatorAgent(BaseAgent):
     agent_name = "Validator"
 
@@ -57,11 +321,19 @@ class ValidatorAgent(BaseAgent):
 
         acceptance_criteria = story.acceptance_criteria if hasattr(story, 'acceptance_criteria') else story.get('acceptance_criteria', '')
 
+        impl_map = context.get('implementation_map', {})
+        repo_dir_map = context.get('repo_dir_map') or developer_output.get('repo_dir_map') or impl_map.get('repo_dir_map') or {}
+        default_repo_dir = developer_output.get('repo_dir') or impl_map.get('repo_dir') or context.get('workspace_dir') or ''
+
         changes = developer_output.get('changes', [])
-        changes_list = "\n".join([
-            f"- File: {c.get('file', 'unknown')}\n  Action: {c.get('action')}\n  Description: {c.get('description', '')}\n  Code:\n{c.get('code_snippet') or (c.get('full_content', '')[:600])}"
-            for c in changes
-        ]) or "No changes provided."
+        deterministic = _run_deterministic_checks(
+            changes=changes,
+            developer_output=developer_output,
+            repo_dir_map=repo_dir_map,
+            default_repo_dir=default_repo_dir,
+            logger=self.logger
+        )
+        changes_list = _build_changes_for_prompt(changes, repo_dir_map, default_repo_dir)
 
         qa_feedback = context.get('qa_feedback')
         rework_section = ""
@@ -72,16 +344,6 @@ class ValidatorAgent(BaseAgent):
 You MUST specifically confirm whether these previously-rejected issues have been addressed and resolved:
 {qa_feedback}
 """
-
-        # Ground truth: Inspect actual disk files if workspace_repo_dir exists
-        impl_map = context.get('implementation_map', {})
-        repo_dir = impl_map.get('repo_dir') or context.get('workspace_dir')
-        disk_verified_count = 0
-        if repo_dir and os.path.exists(repo_dir):
-            for c in changes:
-                rf = c.get('file')
-                if rf and os.path.exists(os.path.join(repo_dir, rf)):
-                    disk_verified_count += 1
 
         # ── RAG Query #3: Contract & Architecture Verification ──
         rag_verification_context = ""
@@ -107,7 +369,8 @@ You MUST specifically confirm whether these previously-rejected issues have been
         prompt = VALIDATOR_PROMPT_TEMPLATE.format(
             acceptance_criteria=acceptance_criteria,
             dev_summary=developer_output.get('summary', 'No summary provided'),
-            changes_list=changes_list
+            changes_list=changes_list,
+            deterministic_report=deterministic['summary']
         ) + rework_section + rag_verification_context
 
         try:
@@ -117,7 +380,6 @@ You MUST specifically confirm whether these previously-rejected issues have been
                 agent_name="Validator"
             )
 
-            import json
             llm_response = llm_response.strip()
             if llm_response.startswith("```"):
                 llm_response = llm_response.split("```")[1]
@@ -140,10 +402,16 @@ You MUST specifically confirm whether these previously-rejected issues have been
             satisfied_count = sum(1 for c in criteria_results if _is_satisfied(c))
             total_criteria = len(criteria_results)
 
-            has_route_change = any('route' in (c.get('file') or '') or 'user' in (c.get('file') or '') for c in changes)
-            has_test_change = any('test' in (c.get('file') or '') for c in changes)
-
-            if not passed:
+            # Hard gate: never pass if deterministic checks (syntax, JSON, imports, tests/build) failed
+            if not deterministic['passed']:
+                passed = False
+                parsed['passed'] = False
+                existing_gaps = parsed.get('gaps') or []
+                parsed['gaps'] = list(dict.fromkeys(list(existing_gaps) + deterministic['errors']))
+                det_feedback = "Deterministic verification failed:\n" + "\n".join(f"- {e}" for e in deterministic['errors'])
+                llm_feedback = (parsed.get('feedback_for_developer') or '').strip()
+                parsed['feedback_for_developer'] = f"{det_feedback}\n\n{llm_feedback}".strip() if llm_feedback else det_feedback
+            elif not passed:
                 if total_criteria > 0 and satisfied_count == total_criteria:
                     passed = True
                     parsed['passed'] = True
@@ -194,6 +462,9 @@ You MUST specifically confirm whether these previously-rejected issues have been
                 success=passed,
                 output={
                     "passed": passed,
+                    "deterministic_passed": deterministic['passed'],
+                    "deterministic_errors": deterministic['errors'],
+                    "deterministic_warnings": deterministic['warnings'],
                     "criteria_results": parsed.get('criteria_results', []),
                     "gaps": parsed.get('gaps', []),
                     "feedback_for_developer": parsed.get('feedback_for_developer', ''),

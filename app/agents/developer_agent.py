@@ -254,8 +254,54 @@ class DeveloperAgent(BaseAgent):
             if repo_files:
                 existing_code_section = "EXISTING REPOSITORY CODE CONTEXT:\n"
                 for fpath, fcontent in repo_files.items():
-                    if fpath.endswith(('.py', '.js', '.ts', '.html', '.json')) and len(fcontent) < 4000:
+                    if fpath.endswith(('.py', '.js', '.jsx', '.ts', '.tsx', '.html', '.json')) and len(fcontent) < 4000:
                         existing_code_section += f"\n--- FILE: {fpath} ---\n{fcontent}\n"
+
+        # ── Read FULL current contents of target files from workspace disk ──
+        # Prevents partial RAG snippets from causing accidental deletions during full_content rewrites.
+        repo_dir_map = impl_map.get('repo_dir_map', {}) or context.get('repo_dir_map', {}) or {}
+        primary_repo_dir = impl_map.get('repo_dir') or context.get('workspace_dir')
+        full_target_sections = []
+        total_full_chars = 0
+        max_total_full_chars = 80000
+        seen_target_keys = set()
+
+        for mod_entry in impl_map.get('files_to_modify', []):
+            if not isinstance(mod_entry, dict):
+                continue
+            rel_file = (mod_entry.get('file') or '').strip()
+            t_repo = (mod_entry.get('target_repo') or '').strip()
+            if not rel_file:
+                continue
+            dedup_key = (t_repo, rel_file)
+            if dedup_key in seen_target_keys:
+                continue
+            seen_target_keys.add(dedup_key)
+
+            resolved_dir = repo_dir_map.get(t_repo) if t_repo and t_repo in repo_dir_map else primary_repo_dir
+            if not resolved_dir:
+                continue
+            abs_target = os.path.join(resolved_dir, rel_file.replace('/', os.sep))
+            if not os.path.isfile(abs_target):
+                continue
+            try:
+                with open(abs_target, 'r', encoding='utf-8', errors='replace') as fh:
+                    file_text = fh.read()
+                if len(file_text) > 25000:
+                    file_text = file_text[:25000] + "\n... [TRUNCATED AT 25000 CHARS]"
+                if total_full_chars + len(file_text) > max_total_full_chars:
+                    break
+                total_full_chars += len(file_text)
+                repo_label = f"[{t_repo}] " if t_repo else ""
+                full_target_sections.append(f"--- FULL FILE: {repo_label}{rel_file} ---\n{file_text}")
+            except Exception as read_err:
+                self.logger.warning(f"[DeveloperAgent] Could not read full target file {rel_file}: {read_err}")
+
+        if full_target_sections:
+            existing_code_section += (
+                "\n\nFULL CURRENT TARGET FILES (READ DIRECTLY FROM WORKSPACE — PRESERVE ALL UNRELATED EXISTING CODE):\n"
+                + "\n\n".join(full_target_sections)
+            )
 
         # ── RAG Query for Reference Sources (Jira Attachments, Git Links, KB) ──
         reference_section = ""
@@ -356,8 +402,12 @@ class DeveloperAgent(BaseAgent):
 
             # Write changes to the correct repo directory (multi-repo routing)
             import os, re
-            repo_dir_map = impl_map.get('repo_dir_map', {})
+            repo_dir_map = impl_map.get('repo_dir_map', {}) or context.get('repo_dir_map', {}) or {}
             primary_repo_dir = impl_map.get('repo_dir') or context.get('workspace_dir')
+            dir_to_repo_name = {os.path.normpath(v): k for k, v in repo_dir_map.items() if v}
+            preservation_warnings = []
+            last_used_repo_dir = primary_repo_dir
+            last_used_repo_name = next(iter(repo_dir_map.keys()), '') if repo_dir_map else ''
 
             for c in changes:
                 rf = c.get('file')
@@ -376,6 +426,9 @@ class DeveloperAgent(BaseAgent):
                     self.logger.warning(f"[DeveloperAgent] repo_dir not found for change {rf} (target_repo={c_target_repo}), skipping write.")
                     continue
 
+                last_used_repo_dir = repo_dir
+                last_used_repo_name = c_target_repo or dir_to_repo_name.get(os.path.normpath(repo_dir), last_used_repo_name)
+
                 full_p = os.path.join(repo_dir, rf)
                 if action == 'delete':
                     if os.path.exists(full_p):
@@ -387,16 +440,26 @@ class DeveloperAgent(BaseAgent):
                 elif action in ('create', 'modify'):
                     cnt = c.get('full_content') or c.get('code_snippet')
                     if cnt:
-                        if action == 'modify' and os.path.exists(full_p) and rf.endswith(('.py', '.js', '.ts')):
+                        if action == 'modify' and os.path.exists(full_p) and rf.endswith(('.py', '.js', '.jsx', '.ts', '.tsx')):
                             try:
                                 with open(full_p, 'r', encoding='utf-8', errors='replace') as f_old:
                                     old_text = f_old.read()
                                 if rf.endswith('.py'):
                                     old_defs = set(re.findall(r'(?:def|class)\s+([a-zA-Z0-9_]+)\s*[\(:]', old_text))
                                     new_defs = set(re.findall(r'(?:def|class)\s+([a-zA-Z0-9_]+)\s*[\(:]', cnt))
-                                    missing_defs = old_defs - new_defs
+                                    missing_defs = sorted(old_defs - new_defs)
                                     if missing_defs:
-                                        self.logger.warning(f"[DeveloperAgent] Preservation Notice: {missing_defs} not found in {rf}.")
+                                        msg = f"Existing Python symbols {missing_defs} removed from '{rf}'"
+                                        preservation_warnings.append(msg)
+                                        self.logger.warning(f"[DeveloperAgent] Preservation Notice: {msg}")
+                                else:
+                                    old_exports = set(re.findall(r'export\s+(?:default\s+)?(?:async\s+)?(?:function|const|class)\s+([a-zA-Z0-9_]+)', old_text))
+                                    new_exports = set(re.findall(r'export\s+(?:default\s+)?(?:async\s+)?(?:function|const|class)\s+([a-zA-Z0-9_]+)', cnt))
+                                    missing_exports = sorted(old_exports - new_exports)
+                                    if missing_exports:
+                                        msg = f"Existing JS/TS exports {missing_exports} removed from '{rf}'"
+                                        preservation_warnings.append(msg)
+                                        self.logger.warning(f"[DeveloperAgent] Preservation Notice: {msg}")
                             except Exception as guard_err:
                                 self.logger.warning(f"[DeveloperAgent] Preservation check warning: {guard_err}")
 
@@ -409,7 +472,7 @@ class DeveloperAgent(BaseAgent):
                 'readme' in (c.get('file') or '').lower()
                 for c in changes
             )
-            if not readme_in_changes and repo_dir and os.path.exists(repo_dir):
+            if not readme_in_changes and last_used_repo_dir and os.path.exists(last_used_repo_dir):
                 try:
                     changelog_entry = (
                         f"\n\n## Changelog & Recent Updates\n\n"
@@ -417,7 +480,7 @@ class DeveloperAgent(BaseAgent):
                         f"{description[:600] if description else 'No description provided.'}\n\n"
                         f"**Acceptance Criteria:**\n{acceptance_criteria[:400] if acceptance_criteria else 'N/A'}\n"
                     )
-                    readme_path = os.path.join(repo_dir, 'README.md')
+                    readme_path = os.path.join(last_used_repo_dir, 'README.md')
                     if os.path.exists(readme_path):
                         with open(readme_path, 'r', encoding='utf-8', errors='replace') as f_in:
                             existing_readme = f_in.read()
@@ -426,14 +489,17 @@ class DeveloperAgent(BaseAgent):
                     new_readme = existing_readme.rstrip() + changelog_entry
                     with open(readme_path, 'w', encoding='utf-8') as f_out:
                         f_out.write(new_readme)
-                    changes.append({
+                    readme_change = {
                         "file": "README.md",
                         "action": "modify",
                         "description": f"Auto-generated changelog entry for: {title}",
                         "code_snippet": changelog_entry,
                         "full_content": new_readme,
                         "satisfies_criteria": ["README documentation updated"]
-                    })
+                    }
+                    if last_used_repo_name:
+                        readme_change["target_repo"] = last_used_repo_name
+                    changes.append(readme_change)
                     self.logger.info(f"[DeveloperAgent] README.md auto-updated for story: {title}")
                 except Exception as readme_err:
                     self.logger.warning(f"[DeveloperAgent] README.md update failed: {readme_err}")
@@ -469,7 +535,9 @@ class DeveloperAgent(BaseAgent):
                     "total_files_changed": parsed.get('total_files_changed', len(changes)),
                     "ready_for_validation": parsed.get('ready_for_validation', True),
                     "loop_iteration": loop_iteration,
-                    "repo_dir": repo_dir
+                    "repo_dir": last_used_repo_dir,
+                    "repo_dir_map": repo_dir_map,
+                    "preservation_warnings": preservation_warnings
                 }
             )
 

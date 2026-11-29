@@ -90,6 +90,7 @@ class Config:
         p.strip() for p in os.getenv("ALLOWED_REPO_PREFIXES", "").split(",") if p.strip()
     ]
     ENABLE_OUTPUT_SCANNING = os.getenv("ENABLE_OUTPUT_SCANNING", "true").lower() == "true"
+    STRICT_VALIDATOR_GATE = os.getenv("STRICT_VALIDATOR_GATE", "false").lower() == "true"
 
     # ── CORS ────────────────────────────────────────────────────
     ALLOWED_ORIGINS = [
