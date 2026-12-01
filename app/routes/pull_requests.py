@@ -56,34 +56,76 @@ def get_pull_request(pr_id):
     return api_response(200, True, "Success", result)
 
 
+def _split_cached_pr_summaries(pr) -> tuple[str, str]:
+    """Split combined cached pr_summary into (primary_summary, secondary_summary)."""
+    raw = (pr.pr_summary or '').strip()
+    if not raw:
+        return '', ''
+    marker = '### 📦 Secondary Repository'
+    if marker in raw:
+        parts = raw.split(marker, 1)
+        primary_part = parts[0].rstrip('- \n')
+        secondary_part = marker + parts[1]
+        return primary_part, secondary_part
+    return raw, ''
+
+
 @pull_requests_bp.route('/<int:pr_id>/conversation', methods=['GET'])
 @require_auth
 @require_role(['Engineering Lead', 'QA Reviewer', 'Admin'])
 def get_pr_conversation(pr_id):
     """
-    Fetch the live GitHub PR conversation history:
+    Fetch the live GitHub PR conversation history per repository:
     - Issue comments (general discussion thread)
     - PR reviews (APPROVED, CHANGES_REQUESTED, COMMENTED verdicts)
     - Inline review comments on code
-    Returns a structured conversation_summary in Markdown plus raw arrays.
+    Returns both per-repo `conversations_by_repo` and merged top-level arrays for backward compatibility.
     """
     pr = PullRequest.query.get_or_404(pr_id)
     story = Story.query.get(pr.story_id) if pr.story_id else None
+    cached_primary, cached_secondary = _split_cached_pr_summaries(pr)
 
-    # Determine repo URL from story's repository_details
-    repo_url = None
+    # Determine primary repo URL fallback from story's repository_details
+    fallback_repo_url = None
     if story and story.repository_details:
         details = story.repository_details
         if isinstance(details, list) and details and isinstance(details[0], dict):
-            repo_url = details[0].get('url', '')
+            fallback_repo_url = details[0].get('url', '')
 
-    if not repo_url or not pr.pr_number:
+    primary_repo_url = pr.pr_url.split('/pull/')[0] if (pr.pr_url and '/pull/' in pr.pr_url) else fallback_repo_url
+    secondary_repo_url = pr.secondary_pr_url.split('/pull/')[0] if (pr.secondary_pr_url and '/pull/' in pr.secondary_pr_url) else None
+
+    if (not primary_repo_url or not pr.pr_number) and (not secondary_repo_url or not pr.secondary_pr_number):
+        fallback_list = []
+        if pr.pr_number or cached_primary:
+            fallback_list.append({
+                "key": "primary",
+                "repo_name": pr.repo_name or "Primary Repository",
+                "pr_number": pr.pr_number,
+                "pr_url": pr.pr_url,
+                "conversation_summary": cached_primary or "No GitHub conversation available.",
+                "issue_comments": [],
+                "reviews": [],
+                "review_comments": [],
+            })
+        if pr.secondary_pr_number or pr.secondary_pr_url or cached_secondary:
+            fallback_list.append({
+                "key": "secondary",
+                "repo_name": pr.secondary_repo_name or "Secondary Repository",
+                "pr_number": pr.secondary_pr_number,
+                "pr_url": pr.secondary_pr_url,
+                "conversation_summary": cached_secondary or "No GitHub conversation available.",
+                "issue_comments": [],
+                "reviews": [],
+                "review_comments": [],
+            })
         return api_response(200, True, "Success", {
             "conversation_summary": pr.pr_summary or "No GitHub conversation available.",
             "issue_comments": [],
             "reviews": [],
             "review_comments": [],
             "pr_number": pr.pr_number,
+            "conversations_by_repo": fallback_list,
             "note": "repo_url or pr_number missing — returning cached summary only"
         })
 
@@ -93,44 +135,77 @@ def get_pr_conversation(pr_id):
             "issue_comments": [],
             "reviews": [],
             "review_comments": [],
-            "conversation_summary": ""
+            "conversation_summary": "",
+            "conversations_by_repo": [],
         }
-        
-        primary_repo_url = pr.pr_url.split('/pull/')[0] if pr.pr_url else None
-        if primary_repo_url and pr.pr_number:
+
+        if primary_repo_url and pr.pr_number and pr.pr_url != 'skipped':
+            repo_entry = {
+                "key": "primary",
+                "repo_name": pr.repo_name or "Primary Repository",
+                "pr_number": pr.pr_number,
+                "pr_url": pr.pr_url,
+                "conversation_summary": cached_primary or "",
+                "issue_comments": [],
+                "reviews": [],
+                "review_comments": [],
+            }
             try:
                 gh_primary = GitHubService.from_app_config(repo_url=primary_repo_url)
                 conv1 = gh_primary.get_pr_conversation(primary_repo_url, pr.pr_number)
                 for c in conv1.get("issue_comments", []):
                     c["repo_tag"] = pr.repo_name
                     conversation["issue_comments"].append(c)
+                    repo_entry["issue_comments"].append(c)
                 for r in conv1.get("reviews", []):
                     r["repo_tag"] = pr.repo_name
                     conversation["reviews"].append(r)
+                    repo_entry["reviews"].append(r)
                 for c in conv1.get("review_comments", []):
                     c["repo_tag"] = pr.repo_name
                     conversation["review_comments"].append(c)
-                conversation["conversation_summary"] += f"### Primary PR ({pr.repo_name})\n{conv1.get('conversation_summary', '')}\n\n"
+                    repo_entry["review_comments"].append(c)
+                repo_summary = conv1.get('conversation_summary', '') or cached_primary or ''
+                repo_entry["conversation_summary"] = repo_summary
+                conversation["conversation_summary"] += f"### Primary PR ({pr.repo_name})\n{repo_summary}\n\n"
             except Exception as e:
                 logger.error(f"Failed to fetch primary PR conversation for PR {pr_id}: {e}")
-        
-        secondary_repo_url = pr.secondary_pr_url.split('/pull/')[0] if pr.secondary_pr_url else None
-        if secondary_repo_url and pr.secondary_pr_number:
+                repo_entry["error"] = str(e)
+            conversation["conversations_by_repo"].append(repo_entry)
+
+        if secondary_repo_url and pr.secondary_pr_number and pr.secondary_pr_url != 'skipped':
+            sec_entry = {
+                "key": "secondary",
+                "repo_name": pr.secondary_repo_name or "Secondary Repository",
+                "pr_number": pr.secondary_pr_number,
+                "pr_url": pr.secondary_pr_url,
+                "conversation_summary": cached_secondary or "",
+                "issue_comments": [],
+                "reviews": [],
+                "review_comments": [],
+            }
             try:
                 gh_sec = GitHubService.from_app_config(repo_url=secondary_repo_url)
                 conv2 = gh_sec.get_pr_conversation(secondary_repo_url, pr.secondary_pr_number)
                 for c in conv2.get("issue_comments", []):
                     c["repo_tag"] = pr.secondary_repo_name
                     conversation["issue_comments"].append(c)
+                    sec_entry["issue_comments"].append(c)
                 for r in conv2.get("reviews", []):
                     r["repo_tag"] = pr.secondary_repo_name
                     conversation["reviews"].append(r)
+                    sec_entry["reviews"].append(r)
                 for c in conv2.get("review_comments", []):
                     c["repo_tag"] = pr.secondary_repo_name
                     conversation["review_comments"].append(c)
-                conversation["conversation_summary"] += f"### Secondary PR ({pr.secondary_repo_name})\n{conv2.get('conversation_summary', '')}\n\n"
+                    sec_entry["review_comments"].append(c)
+                sec_summary = conv2.get('conversation_summary', '') or cached_secondary or ''
+                sec_entry["conversation_summary"] = sec_summary
+                conversation["conversation_summary"] += f"### Secondary PR ({pr.secondary_repo_name})\n{sec_summary}\n\n"
             except Exception as e:
                 logger.error(f"Failed to fetch secondary PR conversation for PR {pr_id}: {e}")
+                sec_entry["error"] = str(e)
+            conversation["conversations_by_repo"].append(sec_entry)
 
         if not conversation["conversation_summary"].strip() and pr.pr_summary:
             conversation["conversation_summary"] = pr.pr_summary

@@ -6,17 +6,25 @@ Writes to DB always. Also calls real GitHub API if token is configured.
 import re
 from app.agents.base_agent import BaseAgent, AgentResult
 from app.services.llm_service import LLMService
+from app.utils.json_utils import parse_llm_json
 
 PR_SUMMARY_PROMPT = """You are DEVAA's Lead Principal Software Architect. Generate an outstanding, comprehensive, and professional GitHub Pull Request description for engineering and QA review.
 
-The PR description will be displayed directly in the GitHub Conversation tab. Anyone reading it must instantly understand:
-1. WHAT the business requirement / user story was.
-2. EXACTLY WHAT changes were made and WHERE (specific file paths, endpoints, methods, and schemas).
-3. PROOF that every Acceptance Criterion from the story was 100% satisfied.
-4. ASSURANCE that existing code was preserved (no breaking changes or unwanted deletions).
+CRITICAL REPOSITORY SCOPE RULE:
+- Target Repository for THIS PR: `{repo_name}`
+- This Pull Request belongs ONLY to `{repo_name}`.
+- Focus strictly on the files, architecture, API contracts, UI components, and Acceptance Criteria relevant to `{repo_name}` listed in FILES CHANGED below.
+- Do NOT repeat or describe file changes belonging to companion repositories—only mention companion repositories briefly if needed for integration context.
+
+The PR description will be displayed directly in the GitHub Conversation tab of `{repo_name}`. Anyone reading it must instantly understand:
+1. WHAT the business requirement / user story was for `{repo_name}`.
+2. EXACTLY WHAT changes were made in `{repo_name}` and WHERE (specific file paths, endpoints, methods, and schemas).
+3. PROOF that every Acceptance Criterion relevant to `{repo_name}` was 100% satisfied.
+4. ASSURANCE that existing code in `{repo_name}` was preserved (no breaking changes or unwanted deletions).
 
 STORY IDENTIFIER: {key_identifier}
 STORY TITLE: {title}
+TARGET REPOSITORY: {repo_name}
 
 STORY REQUIREMENTS & CONTEXT:
 {description}
@@ -24,10 +32,10 @@ STORY REQUIREMENTS & CONTEXT:
 ACCEPTANCE CRITERIA:
 {acceptance_criteria}
 
-DEVELOPER IMPLEMENTATION SUMMARY:
+DEVELOPER IMPLEMENTATION SUMMARY ({repo_name}):
 {dev_summary}
 
-FILES CHANGED & TECHNICAL DETAILS:
+FILES CHANGED IN `{repo_name}`:
 {detailed_changes}
 
 REWORK & QA FEEDBACK (If any):
@@ -35,17 +43,17 @@ REWORK & QA FEEDBACK (If any):
 
 Respond in strictly valid JSON format:
 {{
-  "pr_title": "feat({key_identifier}): Concise descriptive title (under 72 chars)",
-  "pr_description": "## 📌 Summary & Requirements\\n...\\n\\n## 🛠️ Changes Implemented (What, Where & Why)\\n...\\n\\n## 🚀 API Contracts (If applicable)\\n...\\n\\n## ✅ Acceptance Criteria Coverage\\n...\\n\\n## 🔄 Rework & Conversation History\\n...\\n\\n## 🔒 Code Preservation & Quality Assurance\\n..."
+  "pr_title": "feat({key_identifier}): [{repo_name}] Concise descriptive title (under 72 chars)",
+  "pr_description": "## 📌 Summary & Requirements ({repo_name})\\n...\\n\\n## 🛠️ Changes Implemented in `{repo_name}` (What, Where & Why)\\n...\\n\\n## 🚀 API Contracts (If applicable)\\n...\\n\\n## ✅ Acceptance Criteria Coverage\\n...\\n\\n## 🔄 Rework & Conversation History\\n...\\n\\n## 🔒 Code Preservation & Quality Assurance\\n..."
 }}
 
 STRUCTURING GUIDELINES FOR "pr_description":
 - Use standard GitHub Flavored Markdown (headings, bullet points, backtick code spans like `app/routes/users.py`, checkboxes `[x]`).
-- In "## 📌 Summary & Requirements", clearly summarize the purpose of the story and the business requirement.
-- In "## 🛠️ Changes Implemented (What, Where & Why)", list every modified/created file, its path in backticks, clearly describe what was added or updated, and explicitly state WHY this change was made. You MUST include brief code snapshots (snippets of function signatures or key logic) as PROOF for any global functions, utilities, or major logic created, explaining 'I did this for this reason'.
-- In "## 🚀 API Contracts (If applicable)", if any API was created or modified, explicitly detail the HTTP Method, Endpoint URL, Payloads (Request Body/Params), and the full REAL Response Structure based strictly on the actual code provided. Provide exact JSON code block snapshots as proof. Do NOT use static, mock, or default boilerplate data. If no APIs were modified, you may omit this section.
-- In "## ✅ Acceptance Criteria Coverage", list each Acceptance Criterion from the story with `[x]` and explicitly explain how and in which file it was fulfilled.
-- In "## 🔒 Code Preservation & Quality Assurance", confirm that existing functionality/endpoints were preserved and automated test validation passed.
+- In "## 📌 Summary & Requirements ({repo_name})", summarize the story purpose and specifically what `{repo_name}` implements.
+- In "## 🛠️ Changes Implemented in `{repo_name}` (What, Where & Why)", list ONLY the modified/created files in `{repo_name}`, describe what was added or updated, and explicitly state WHY this change was made.
+- In "## 🚀 API Contracts (If applicable)", if `{repo_name}` is a backend/API repo and any API was created or modified, detail the HTTP Method, Endpoint URL, Payloads, and REAL Response Structure. If `{repo_name}` is a frontend repo, describe the API endpoints consumed and UI components/state updated instead.
+- In "## ✅ Acceptance Criteria Coverage", list the Acceptance Criteria applicable to `{repo_name}` with `[x]` and explain which file in `{repo_name}` fulfills each one.
+- In "## 🔒 Code Preservation & Quality Assurance", confirm that existing functionality/endpoints in `{repo_name}` were preserved and automated checks passed.
 
 Respond ONLY with the JSON object."""
 
@@ -194,27 +202,34 @@ class BranchPRAgent(BaseAgent):
                 detailed_changes_lines.append(f"- **`{f}`** ({act}): {desc}{crit_text}")
             detailed_changes = "\\n".join(detailed_changes_lines) if detailed_changes_lines else "No specific files listed."
 
+            pr_descriptions_map = developer_output.get('pr_descriptions', {}) or {}
+            developer_repo_note = ''
+            for k, v in pr_descriptions_map.items():
+                if k.lower() == repo_name.lower() or k.lower() in repo_name.lower() or repo_name.lower() in k.lower():
+                    developer_repo_note = str(v or '').strip()
+                    break
+
+            scoped_dev_summary = (
+                developer_repo_note
+                or (developer_output.get('summary', '') if not is_multi_repo else f"Implemented changes for repository '{repo_name}'.")
+            )
+
             try:
                 llm_response = LLMService.generate_response(
                     prompt=PR_SUMMARY_PROMPT.format(
                         key_identifier=key_identifier,
                         title=title,
+                        repo_name=repo_name,
                         description=description or "No description provided.",
                         acceptance_criteria=acceptance_criteria or "No acceptance criteria specified.",
-                        dev_summary=f"Changes for repository: {repo_name}. " + developer_output.get('summary', ''),
+                        dev_summary=scoped_dev_summary,
                         detailed_changes=detailed_changes,
                         qa_feedback_section=context.get('qa_feedback', 'None/First Iteration')
                     ),
                     system_instruction="Respond ONLY with valid JSON.",
                     agent_name="BranchPR"
                 )
-                import json
-                llm_response = llm_response.strip()
-                if llm_response.startswith("```"):
-                    llm_response = llm_response.split("```")[1]
-                    if llm_response.startswith("json"):
-                        llm_response = llm_response[4:]
-                pr_meta = json.loads(llm_response)
+                pr_meta = parse_llm_json(llm_response)
             except Exception as e:
                 self.logger.warning(f"PR summary LLM failed, using structured fallback: {e}")
                 ac_lines = []
@@ -225,15 +240,15 @@ class BranchPRAgent(BaseAgent):
                             ac_lines.append(f"- [x] {clean_line}")
                 ac_formatted = "\\n".join(ac_lines) if ac_lines else "- [x] All story acceptance criteria fulfilled and verified."
 
-                fallback_desc = f"""## 📌 Summary
+                fallback_desc = f"""## 📌 Summary ({repo_name})
 **Story:** {key_identifier} — {title}
 
-### Problem Statement & Requirement
-{description or 'Automated implementation requested for: ' + title}
+### Implementation Focus
+{scoped_dev_summary}
 
 ---
 
-## 🛠️ Changes Implemented (What, Where & Why)
+## 🛠️ Changes Implemented in `{repo_name}` (What, Where & Why)
 {detailed_changes}
 
 ---
@@ -249,17 +264,15 @@ class BranchPRAgent(BaseAgent):
 ---
 
 ## 🔒 Code Preservation & Quality Assurance
-- Pre-existing endpoints, functions, and tests remain intact.
+- Pre-existing endpoints, functions, and tests in `{repo_name}` remain intact.
 - Code validated through DEVAA autonomous engineering pipeline.
 """
                 pr_meta = {
-                    "pr_title": f"feat({key_identifier}): {title[:60]}",
+                    "pr_title": f"feat({key_identifier}): [{repo_name}] {title[:50]}" if is_multi_repo else f"feat({key_identifier}): {title[:60]}",
                     "pr_description": fallback_desc.strip()
                 }
 
             pr_desc = pr_meta.get('pr_description', '')
-            pr_descriptions_map = developer_output.get('pr_descriptions', {})
-            developer_repo_note = pr_descriptions_map.get(repo_name, '').strip()
 
             arch_note_section = ""
             if developer_repo_note:
@@ -268,28 +281,21 @@ class BranchPRAgent(BaseAgent):
                     f"> {developer_repo_note}\n\n"
                 )
 
-            # Build Cross-Repository Section for Multi-Repo setups
+            # Concise Cross-Repository pointer (without duplicating all companion file details)
             other_repo_names = [r for r in repo_names if r != repo_name]
             cross_repo_section = ""
             if other_repo_names:
-                companion_blocks = []
+                companion_lines = []
                 for o_name in other_repo_names:
                     o_changes = changes_by_repo.get(o_name, [])
                     if o_changes:
-                        o_lines = [
-                            f"- **`{c.get('file', 'unknown')}`** ({str(c.get('action', 'modify')).capitalize()}): {c.get('description', '')}"
-                            for c in o_changes
-                        ]
-                        companion_blocks.append(
-                            f"### 📦 Companion Repository: `{o_name}`\n"
-                            f"This user story spans across multiple repositories. Complementary changes are implemented in `{o_name}` (Branch: `{branch_name}`):\n"
-                            + "\n".join(o_lines)
+                        companion_lines.append(
+                            f"- **`{o_name}`** (Branch: `{branch_name}` · {len(o_changes)} file(s) modified) — see the companion Pull Request in `{o_name}`."
                         )
-                if companion_blocks:
+                if companion_lines:
                     cross_repo_section = (
-                        "\n\n---\n## 🔗 Associated Pull Requests & Cross-Repository Changes\n\n"
-                        + "\n\n".join(companion_blocks)
-                        + "\n\n> ℹ️ *Reviewers: Both repositories are synchronized under this story. Please review companion changes to ensure full system integration.*"
+                        "\n\n---\n## 🔗 Companion Repository PR\n"
+                        + "\n".join(companion_lines)
                     )
 
             final_pr_body = (
