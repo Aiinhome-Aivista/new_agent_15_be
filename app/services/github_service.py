@@ -309,6 +309,7 @@ class GitHubService:
                     "pr_number": pr_number,
                     "title": data.get("title"),
                     "state": data.get("state"),
+                    "merged": bool(data.get("merged", False)),
                     "mergeable": data.get("mergeable"),
                     "mergeable_state": data.get("mergeable_state"),
                     "head_branch": data.get("head", {}).get("ref"),
