@@ -9,6 +9,7 @@ Multi-key Gemini support:
 """
 import itertools
 import logging
+import threading
 import warnings
 import requests
 
@@ -25,6 +26,7 @@ logger = logging.getLogger(__name__)
 # Module-level round-robin iterator (shared across requests)
 _rr_cycle = None
 _rr_keys: list[str] = []
+_usage_local = threading.local()
 
 
 def _build_key_pool(config: dict) -> list[str]:
@@ -88,6 +90,31 @@ def _get_gemini_key(config: dict, agent_name: str | None = None) -> str:
 class LLMService:
 
     @staticmethod
+    def get_last_usage() -> dict | None:
+        """Return token usage metadata recorded by the last LLM call on this thread."""
+        usage = getattr(_usage_local, "last_usage", None)
+        return dict(usage) if isinstance(usage, dict) else None
+
+    @staticmethod
+    def _set_last_usage(
+        model: str | None,
+        input_tokens: int,
+        output_tokens: int,
+        total_tokens: int,
+        is_estimated: bool = False,
+    ) -> None:
+        in_tok = max(0, int(input_tokens or 0))
+        out_tok = max(0, int(output_tokens or 0))
+        tot_tok = max(0, int(total_tokens or 0)) or (in_tok + out_tok)
+        _usage_local.last_usage = {
+            "model": model or "",
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "total_tokens": tot_tok,
+            "is_estimated": bool(is_estimated),
+        }
+
+    @staticmethod
     def generate_response(
         prompt: str,
         system_instruction: str | None = None,
@@ -109,6 +136,7 @@ class LLMService:
                                 requests structured JSON output from supported providers.
             temperature:        Optional sampling temperature override.
         """
+        _usage_local.last_usage = None
         if not expect_json and system_instruction and "valid json" in system_instruction.lower():
             expect_json = True
 
@@ -220,6 +248,29 @@ class LLMService:
                         )
                     else:
                         raise
+                usage_meta = getattr(response, "usage_metadata", None)
+                if usage_meta is not None:
+                    in_tok = getattr(usage_meta, "prompt_token_count", 0) or 0
+                    out_tok = getattr(usage_meta, "candidates_token_count", 0) or 0
+                    tot_tok = getattr(usage_meta, "total_token_count", 0) or (in_tok + out_tok)
+                    LLMService._set_last_usage(
+                        model=m_name,
+                        input_tokens=in_tok,
+                        output_tokens=out_tok,
+                        total_tokens=tot_tok,
+                        is_estimated=False,
+                    )
+                else:
+                    resp_text = getattr(response, "text", "") or ""
+                    est_in = (len(prompt or "") + len(system_instruction or "")) // 4
+                    est_out = len(resp_text) // 4
+                    LLMService._set_last_usage(
+                        model=m_name,
+                        input_tokens=est_in,
+                        output_tokens=est_out,
+                        total_tokens=est_in + est_out,
+                        is_estimated=True,
+                    )
                 return response.text
             except Exception as e:
                 last_error = e
@@ -257,6 +308,27 @@ class LLMService:
             response = requests.post(api_url, json=payload, timeout=timeout)
             response.raise_for_status()
             data = response.json()
-            return data.get("response", data.get("text", str(data)))
+            text_out = data.get("response", data.get("text", str(data)))
+            if isinstance(data, dict) and ("prompt_eval_count" in data or "eval_count" in data):
+                in_tok = int(data.get("prompt_eval_count") or 0)
+                out_tok = int(data.get("eval_count") or 0)
+                LLMService._set_last_usage(
+                    model=model,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    total_tokens=in_tok + out_tok,
+                    is_estimated=False,
+                )
+            else:
+                est_in = (len(prompt or "") + len(system_instruction or "")) // 4
+                est_out = len(text_out or "") // 4
+                LLMService._set_last_usage(
+                    model=model,
+                    input_tokens=est_in,
+                    output_tokens=est_out,
+                    total_tokens=est_in + est_out,
+                    is_estimated=True,
+                )
+            return text_out
         except requests.RequestException as e:
             raise RuntimeError(f"Local LLM API Error: {str(e)}")

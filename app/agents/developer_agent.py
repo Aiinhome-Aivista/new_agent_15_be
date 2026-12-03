@@ -86,15 +86,96 @@ You MUST address ALL of the above QA comments in this implementation.
 class DeveloperAgent(BaseAgent):
     agent_name = "Developer"
 
-    def _save_prompt_to_scratch(
-        self, context: dict, prompt: str, title: str, description: str,
-        acceptance_criteria: str, repo_names_list: str, impl_map: dict,
-        existing_code_section: str, reference_section: str, rework_section: str,
-        loop_iteration: int
+    @staticmethod
+    def _sanitize_filename_part(text: str, max_len: int = 75) -> str:
+        """Convert arbitrary story key/title into a clean, readable Windows-safe filename token."""
+        cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', ' ', str(text or '').strip())
+        cleaned = re.sub(r'[\s]+', '_', cleaned)
+        cleaned = re.sub(r'_+', '_', cleaned).strip('._ ')
+        if len(cleaned) > max_len:
+            truncated = cleaned[:max_len]
+            if '_' in truncated and truncated.rfind('_') > max_len // 2:
+                truncated = truncated[:truncated.rfind('_')]
+            cleaned = truncated.strip('._ ')
+        return cleaned
+
+    def _build_llm_context_filename(
+        self,
+        story_key: str,
+        title: str,
+        workflow_id: int,
+        story_id: int,
+        loop_iteration: int,
+    ) -> str:
+        """Build an easily recognizable title-wise `.md` filename for the LLM context artifact."""
+        safe_key = self._sanitize_filename_part(story_key, max_len=30)
+        safe_title = self._sanitize_filename_part(title, max_len=75) or f"story_{story_id}"
+
+        parts = []
+        if safe_key:
+            parts.append(safe_key)
+        parts.append(safe_title)
+        parts.append(f"wf{workflow_id}")
+        if not safe_key and story_id:
+            parts.append(f"story{story_id}")
+        parts.append(f"iter{loop_iteration}")
+        return "_".join(parts) + ".md"
+
+    @staticmethod
+    def _collect_llm_usage(
+        prompt_text: str,
+        response_text: str,
+        system_instruction: str = "",
+        previous_usage: dict | None = None,
+    ) -> dict:
+        """Read exact token usage from `LLMService.get_last_usage()` with char/4 fallback."""
+        last_usage = None
+        if hasattr(LLMService, "get_last_usage"):
+            last_usage = LLMService.get_last_usage()
+
+        if isinstance(last_usage, dict) and (
+            last_usage.get("total_tokens") or last_usage.get("input_tokens") or last_usage.get("output_tokens")
+        ):
+            in_tok = int(last_usage.get("input_tokens") or 0)
+            out_tok = int(last_usage.get("output_tokens") or 0)
+            tot_tok = int(last_usage.get("total_tokens") or 0) or (in_tok + out_tok)
+            model_name = last_usage.get("model") or ""
+            is_est = bool(last_usage.get("is_estimated", False))
+        else:
+            in_tok = (len(prompt_text or "") + len(system_instruction or "")) // 4
+            out_tok = len(response_text or "") // 4
+            tot_tok = in_tok + out_tok
+            model_name = ""
+            is_est = True
+
+        if previous_usage:
+            return {
+                "model": model_name or previous_usage.get("model", ""),
+                "input_tokens": int(previous_usage.get("input_tokens", 0)) + in_tok,
+                "output_tokens": int(previous_usage.get("output_tokens", 0)) + out_tok,
+                "total_tokens": int(previous_usage.get("total_tokens", 0)) + tot_tok,
+                "is_estimated": bool(previous_usage.get("is_estimated", False) or is_est),
+                "llm_calls": int(previous_usage.get("llm_calls", 1)) + 1,
+            }
+
+        return {
+            "model": model_name,
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "total_tokens": tot_tok,
+            "is_estimated": is_est,
+            "llm_calls": 1,
+        }
+
+    def _save_llm_context_markdown(
+        self, context: dict, prompt: str, system_instruction: str, title: str,
+        description: str, acceptance_criteria: str, repo_names_list: str,
+        impl_map: dict, existing_code_section: str, reference_section: str,
+        rework_section: str, loop_iteration: int, token_usage: dict | None = None
     ) -> str:
         """
-        Saves the formatted input context and raw prompt to backend/scratch/ as Markdown.
-        Creates both a specific run file and overwrites 'latest_developer_prompt.md'.
+        Saves the structured development JSON context and full raw prompt to
+        `backend/llm_context/` as a readable, title-named Markdown file.
         """
         try:
             from app.utils.time_utils import get_ist_now
@@ -105,10 +186,17 @@ class DeveloperAgent(BaseAgent):
 
         story = context.get('story')
         story_id = getattr(story, 'id', None) or (story.get('id', 0) if isinstance(story, dict) else 0)
+        story_key = (
+            getattr(story, 'jira_story_key', None)
+            or getattr(story, 'external_task_id', None)
+            or (story.get('jira_story_key') or story.get('external_task_id') if isinstance(story, dict) else None)
+            or ''
+        )
         workflow_id = context.get('workflow_id', 0)
+        qa_feedback = context.get('qa_feedback')
 
-        scratch_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', 'scratch'))
-        os.makedirs(scratch_dir, exist_ok=True)
+        llm_context_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', 'llm_context'))
+        os.makedirs(llm_context_dir, exist_ok=True)
 
         files_to_modify_val = impl_map.get('files_to_modify', [])
         files_to_modify_str = json.dumps(files_to_modify_val, indent=2) if isinstance(files_to_modify_val, (list, dict)) else str(files_to_modify_val)
@@ -116,12 +204,86 @@ class DeveloperAgent(BaseAgent):
         patterns_found_val = impl_map.get('patterns_found', [])
         patterns_found_str = json.dumps(patterns_found_val, indent=2) if isinstance(patterns_found_val, (list, dict)) else str(patterns_found_val)
 
-        md_content = f"""# 🚀 DEVAA Developer Agent — LLM Input Context
+        target_repos_list = [
+            line.strip().lstrip('-').strip()
+            for line in (repo_names_list or '').splitlines()
+            if line.strip()
+        ]
+        est_input_tokens = (len(prompt or "") + len(system_instruction or "")) // 4
+        if token_usage:
+            in_tok = int(token_usage.get("input_tokens", 0) or 0)
+            out_tok = int(token_usage.get("output_tokens", 0) or 0)
+            tot_tok = int(token_usage.get("total_tokens", 0) or 0) or (in_tok + out_tok)
+            is_est = bool(token_usage.get("is_estimated", False))
+            prefix = "~" if is_est else ""
+            suffix = " (estimated)" if is_est else ""
+            calls_note = f" across {token_usage['llm_calls']} LLM calls" if token_usage.get("llm_calls", 1) > 1 else ""
+            total_tokens_display = f"{prefix}{tot_tok:,}{suffix}{calls_note}"
+            input_tokens_display = f"{prefix}{in_tok:,}{suffix}"
+            output_tokens_display = f"{prefix}{out_tok:,}{suffix}"
+            model_display = token_usage.get("model") or "N/A"
+        else:
+            in_tok = est_input_tokens
+            out_tok = 0
+            tot_tok = est_input_tokens
+            is_est = True
+            total_tokens_display = f"~{est_input_tokens:,} (estimated input; awaiting LLM response)"
+            input_tokens_display = f"~{est_input_tokens:,} (estimated)"
+            output_tokens_display = "Pending..."
+            model_display = "Pending..."
+
+        development_payload = {
+            "generated_at_ist": timestamp,
+            "workflow_id": workflow_id,
+            "story_id": story_id,
+            "story_key": story_key or None,
+            "title": title,
+            "description": description or "",
+            "acceptance_criteria": acceptance_criteria or "",
+            "loop_iteration": loop_iteration,
+            "target_repositories": target_repos_list,
+            "implementation_map": {
+                "context_summary": impl_map.get('context_summary', ''),
+                "files_to_modify": files_to_modify_val,
+                "patterns_found": patterns_found_val,
+                "implementation_notes": impl_map.get('implementation_notes', ''),
+            },
+            "qa_feedback": qa_feedback or None,
+            "llm_request": {
+                "agent_name": self.agent_name,
+                "model": token_usage.get("model") if token_usage else None,
+                "expect_json": True,
+                "system_instruction": system_instruction,
+                "prompt_chars": len(prompt),
+                "estimated_input_tokens": est_input_tokens,
+                "input_tokens": in_tok,
+                "output_tokens": out_tok if token_usage else None,
+                "total_tokens": tot_tok,
+                "tokens_estimated": is_est,
+                "llm_calls": token_usage.get("llm_calls", 1) if token_usage else 0,
+            },
+        }
+        payload_json_str = json.dumps(development_payload, indent=2, ensure_ascii=False, default=str)
+
+        md_content = f"""# 🚀 DEVAA Developer Agent — LLM Development Context
 - **Generated At**: {timestamp} (IST)
+- **Story Key**: {story_key or 'N/A'}
+- **Story Title**: {title}
 - **Workflow ID**: #{workflow_id}
-- **Story ID**: #{story_id} ({title})
+- **Story ID**: #{story_id}
 - **Iteration**: {loop_iteration}
-- **Total Prompt Characters**: {len(prompt)} chars (~{len(prompt)//4} tokens)
+- **Model Used**: {model_display}
+- **Total Tokens**: {total_tokens_display}
+- **Input (Prompt) Tokens**: {input_tokens_display}
+- **Output (Completion) Tokens**: {output_tokens_display}
+- **Total Prompt Characters**: {len(prompt):,} chars (~{est_input_tokens:,} est. input tokens)
+
+---
+
+## 📦 Structured Development Payload JSON (Sent to LLM)
+```json
+{payload_json_str}
+```
 
 ---
 
@@ -179,17 +341,24 @@ class DeveloperAgent(BaseAgent):
 {prompt}
 ```
 """
-        run_filename = f"developer_prompt_wf_{workflow_id}_story_{story_id}_iter_{loop_iteration}.md"
-        run_filepath = os.path.join(scratch_dir, run_filename)
+        run_filename = self._build_llm_context_filename(
+            story_key=story_key,
+            title=title,
+            workflow_id=workflow_id,
+            story_id=story_id,
+            loop_iteration=loop_iteration,
+        )
+        run_filepath = os.path.join(llm_context_dir, run_filename)
         with open(run_filepath, "w", encoding="utf-8") as f:
             f.write(md_content)
 
-        latest_filepath = os.path.join(scratch_dir, "latest_developer_prompt.md")
-        with open(latest_filepath, "w", encoding="utf-8") as f:
-            f.write(md_content)
-
-        self.logger.info(f"[DeveloperAgent] Saved prompt markdown to {run_filepath} and {latest_filepath}")
+        self.logger.info(f"[DeveloperAgent] Saved LLM context markdown to {run_filepath}")
         return run_filepath
+
+    def _save_prompt_to_scratch(self, *args, **kwargs) -> str:
+        """Backward-compatible alias delegating to `_save_llm_context_markdown`."""
+        kwargs.setdefault("system_instruction", "You are a senior software developer. Respond ONLY with valid JSON.")
+        return self._save_llm_context_markdown(*args, **kwargs)
 
     def _execute(self, context: dict) -> AgentResult:
         story = context.get('story')
@@ -368,36 +537,46 @@ class DeveloperAgent(BaseAgent):
             except Exception as e:
                 self.logger.warning(f"[DeveloperAgent] Failed to persist prompt to step_record in DB: {e}")
 
-        # ── 2. Save formatted context and raw prompt to backend/scratch/ Markdown ──
-        try:
-            self._save_prompt_to_scratch(
-                context=context,
-                prompt=prompt,
-                title=title,
-                description=description,
-                acceptance_criteria=acceptance_criteria,
-                repo_names_list=repo_names_list,
-                impl_map=impl_map,
-                existing_code_section=existing_code_section,
-                reference_section=reference_section,
-                rework_section=rework_section,
-                loop_iteration=loop_iteration
-            )
-        except Exception as scratch_err:
-            self.logger.warning(f"[DeveloperAgent] Failed to save prompt to scratch directory: {scratch_err}")
+        system_instruction = "You are a senior software developer. Respond ONLY with valid JSON."
 
+        def _persist_llm_context_md(token_usage: dict | None = None):
+            try:
+                self._save_llm_context_markdown(
+                    context=context,
+                    prompt=prompt,
+                    system_instruction=system_instruction,
+                    title=title,
+                    description=description,
+                    acceptance_criteria=acceptance_criteria,
+                    repo_names_list=repo_names_list,
+                    impl_map=impl_map,
+                    existing_code_section=existing_code_section,
+                    reference_section=reference_section,
+                    rework_section=rework_section,
+                    loop_iteration=loop_iteration,
+                    token_usage=token_usage,
+                )
+            except Exception as ctx_err:
+                self.logger.warning(f"[DeveloperAgent] Failed to save LLM context markdown: {ctx_err}")
+
+        # ── 2. Save structured JSON context & raw prompt to backend/llm_context/ Markdown ──
+        _persist_llm_context_md(token_usage=None)
+
+        token_usage = None
         try:
             llm_response = LLMService.generate_response(
                 prompt=prompt,
-                system_instruction="You are a senior software developer. Respond ONLY with valid JSON.",
+                system_instruction=system_instruction,
                 agent_name="Developer",
                 expect_json=True
             )
+            token_usage = self._collect_llm_usage(prompt, llm_response, system_instruction)
 
             try:
                 parsed = parse_llm_json(llm_response)
             except ValueError as parse_err:
                 self.logger.warning(f"[DeveloperAgent] Initial JSON parse failed ({parse_err}); attempting 1-shot JSON repair...")
+                repair_sys = "You are a strict JSON syntax repair tool. Respond ONLY with valid JSON."
                 repair_prompt = (
                     "Fix the syntax of the following invalid JSON so that it is strictly valid JSON "
                     "matching the required schema (summary, pr_descriptions, changes, total_files_changed, ready_for_validation). "
@@ -406,11 +585,20 @@ class DeveloperAgent(BaseAgent):
                 )
                 repaired_response = LLMService.generate_response(
                     prompt=repair_prompt,
-                    system_instruction="You are a strict JSON syntax repair tool. Respond ONLY with valid JSON.",
+                    system_instruction=repair_sys,
                     agent_name="Developer",
                     expect_json=True
                 )
+                token_usage = self._collect_llm_usage(
+                    repair_prompt,
+                    repaired_response,
+                    repair_sys,
+                    previous_usage=token_usage,
+                )
                 parsed = parse_llm_json(repaired_response)
+
+            # Update top-of-file token counts in backend/llm_context/ with actual LLM usage
+            _persist_llm_context_md(token_usage=token_usage)
 
             summary = parsed.get('summary', '')
             pr_descriptions = parsed.get('pr_descriptions', {})
@@ -543,6 +731,7 @@ class DeveloperAgent(BaseAgent):
             return AgentResult(
                 success=True,
                 prompt=prompt,
+                token_count=int(token_usage.get("total_tokens", 0)) if token_usage else 0,
                 output={
                     "summary": summary,
                     "pr_descriptions": pr_descriptions,
