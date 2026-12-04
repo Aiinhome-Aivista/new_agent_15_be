@@ -9,6 +9,7 @@ Multi-key Gemini support:
 """
 import itertools
 import logging
+import threading
 import warnings
 import requests
 
@@ -25,6 +26,7 @@ logger = logging.getLogger(__name__)
 # Module-level round-robin iterator (shared across requests)
 _rr_cycle = None
 _rr_keys: list[str] = []
+_usage_local = threading.local()
 
 
 def _build_key_pool(config: dict) -> list[str]:
@@ -88,11 +90,38 @@ def _get_gemini_key(config: dict, agent_name: str | None = None) -> str:
 class LLMService:
 
     @staticmethod
+    def get_last_usage() -> dict | None:
+        """Return token usage metadata recorded by the last LLM call on this thread."""
+        usage = getattr(_usage_local, "last_usage", None)
+        return dict(usage) if isinstance(usage, dict) else None
+
+    @staticmethod
+    def _set_last_usage(
+        model: str | None,
+        input_tokens: int,
+        output_tokens: int,
+        total_tokens: int,
+        is_estimated: bool = False,
+    ) -> None:
+        in_tok = max(0, int(input_tokens or 0))
+        out_tok = max(0, int(output_tokens or 0))
+        tot_tok = max(0, int(total_tokens or 0)) or (in_tok + out_tok)
+        _usage_local.last_usage = {
+            "model": model or "",
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "total_tokens": tot_tok,
+            "is_estimated": bool(is_estimated),
+        }
+
+    @staticmethod
     def generate_response(
         prompt: str,
         system_instruction: str | None = None,
         provider_override: str | None = None,
         agent_name: str | None = None,
+        expect_json: bool = False,
+        temperature: float | None = None,
     ) -> str:
         """
         Route the prompt to the appropriate LLM provider.
@@ -103,7 +132,14 @@ class LLMService:
             provider_override:  Force a specific provider (overrides config).
             agent_name:         Name of the calling agent (e.g. 'Developer').
                                 Used to select the dedicated Gemini key.
+            expect_json:        When True (or when system_instruction demands JSON),
+                                requests structured JSON output from supported providers.
+            temperature:        Optional sampling temperature override.
         """
+        _usage_local.last_usage = None
+        if not expect_json and system_instruction and "valid json" in system_instruction.lower():
+            expect_json = True
+
         provider = (
             provider_override
             or current_app.config.get("LLM_PROVIDER", "gemini")
@@ -111,7 +147,13 @@ class LLMService:
 
         if provider == "gemini":
             try:
-                return LLMService._call_gemini(prompt, system_instruction, agent_name)
+                return LLMService._call_gemini(
+                    prompt,
+                    system_instruction,
+                    agent_name,
+                    expect_json=expect_json,
+                    temperature=temperature,
+                )
             except Exception as e:
                 # If Gemini fails, check if local/custom LLM endpoint is available as fallback
                 local_url = current_app.config.get("LLM_API_URL")
@@ -136,16 +178,32 @@ class LLMService:
         prompt: str,
         system_instruction: str | None = None,
         agent_name: str | None = None,
+        expect_json: bool = False,
+        temperature: float | None = None,
     ) -> str:
         config = current_app.config
         api_key = _get_gemini_key(config, agent_name)
 
         genai.configure(api_key=api_key)
         preferred_model = config.get("GEMINI_MODEL", "gemini-3.1-flash-lite")
+        if agent_name == "Developer" and config.get("GEMINI_DEVELOPER_MODEL"):
+            preferred_model = config.get("GEMINI_DEVELOPER_MODEL").strip()
+        elif agent_name == "Validator" and config.get("GEMINI_VALIDATOR_MODEL"):
+            preferred_model = config.get("GEMINI_VALIDATOR_MODEL").strip()
 
         kwargs = {}
         if system_instruction:
             kwargs["system_instruction"] = system_instruction
+
+        base_timeout = int(config.get("LLM_TIMEOUT", 120) or 120)
+        request_timeout = max(base_timeout, 180) if agent_name in ("Developer", "RepoAnalysis") else max(base_timeout, 90)
+
+        gen_config = {}
+        if expect_json:
+            gen_config["response_mime_type"] = "application/json"
+            gen_config["temperature"] = 0.1 if temperature is None else temperature
+        elif temperature is not None:
+            gen_config["temperature"] = temperature
 
         candidate_models = [
             preferred_model,
@@ -169,7 +227,50 @@ class LLMService:
         for m_name in models_to_try:
             try:
                 model = genai.GenerativeModel(m_name, **kwargs)
-                response = model.generate_content(prompt, request_options={'timeout': 60})
+                try:
+                    if gen_config:
+                        response = model.generate_content(
+                            prompt,
+                            generation_config=gen_config,
+                            request_options={'timeout': request_timeout}
+                        )
+                    else:
+                        response = model.generate_content(
+                            prompt,
+                            request_options={'timeout': request_timeout}
+                        )
+                except Exception as cfg_err:
+                    # Fallback without response_mime_type if a specific model rejects JSON mime config
+                    if gen_config and "response_mime_type" in str(cfg_err).lower():
+                        response = model.generate_content(
+                            prompt,
+                            request_options={'timeout': request_timeout}
+                        )
+                    else:
+                        raise
+                usage_meta = getattr(response, "usage_metadata", None)
+                if usage_meta is not None:
+                    in_tok = getattr(usage_meta, "prompt_token_count", 0) or 0
+                    out_tok = getattr(usage_meta, "candidates_token_count", 0) or 0
+                    tot_tok = getattr(usage_meta, "total_token_count", 0) or (in_tok + out_tok)
+                    LLMService._set_last_usage(
+                        model=m_name,
+                        input_tokens=in_tok,
+                        output_tokens=out_tok,
+                        total_tokens=tot_tok,
+                        is_estimated=False,
+                    )
+                else:
+                    resp_text = getattr(response, "text", "") or ""
+                    est_in = (len(prompt or "") + len(system_instruction or "")) // 4
+                    est_out = len(resp_text) // 4
+                    LLMService._set_last_usage(
+                        model=m_name,
+                        input_tokens=est_in,
+                        output_tokens=est_out,
+                        total_tokens=est_in + est_out,
+                        is_estimated=True,
+                    )
                 return response.text
             except Exception as e:
                 last_error = e
@@ -207,6 +308,27 @@ class LLMService:
             response = requests.post(api_url, json=payload, timeout=timeout)
             response.raise_for_status()
             data = response.json()
-            return data.get("response", data.get("text", str(data)))
+            text_out = data.get("response", data.get("text", str(data)))
+            if isinstance(data, dict) and ("prompt_eval_count" in data or "eval_count" in data):
+                in_tok = int(data.get("prompt_eval_count") or 0)
+                out_tok = int(data.get("eval_count") or 0)
+                LLMService._set_last_usage(
+                    model=model,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    total_tokens=in_tok + out_tok,
+                    is_estimated=False,
+                )
+            else:
+                est_in = (len(prompt or "") + len(system_instruction or "")) // 4
+                est_out = len(text_out or "") // 4
+                LLMService._set_last_usage(
+                    model=model,
+                    input_tokens=est_in,
+                    output_tokens=est_out,
+                    total_tokens=est_in + est_out,
+                    is_estimated=True,
+                )
+            return text_out
         except requests.RequestException as e:
             raise RuntimeError(f"Local LLM API Error: {str(e)}")

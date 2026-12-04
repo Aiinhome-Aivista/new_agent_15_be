@@ -6,10 +6,12 @@ BranchPRAgent can route commits to the correct repository.
 Can receive QA feedback for rework cycles.
 """
 import os
+import re
 import json
 import logging
 from app.agents.base_agent import BaseAgent, AgentResult
 from app.services.llm_service import LLMService
+from app.utils.json_utils import parse_llm_json
 
 
 DEVELOPER_PROMPT_TEMPLATE = """You are a senior full-stack software engineer.
@@ -84,15 +86,96 @@ You MUST address ALL of the above QA comments in this implementation.
 class DeveloperAgent(BaseAgent):
     agent_name = "Developer"
 
-    def _save_prompt_to_scratch(
-        self, context: dict, prompt: str, title: str, description: str,
-        acceptance_criteria: str, repo_names_list: str, impl_map: dict,
-        existing_code_section: str, reference_section: str, rework_section: str,
-        loop_iteration: int
+    @staticmethod
+    def _sanitize_filename_part(text: str, max_len: int = 75) -> str:
+        """Convert arbitrary story key/title into a clean, readable Windows-safe filename token."""
+        cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', ' ', str(text or '').strip())
+        cleaned = re.sub(r'[\s]+', '_', cleaned)
+        cleaned = re.sub(r'_+', '_', cleaned).strip('._ ')
+        if len(cleaned) > max_len:
+            truncated = cleaned[:max_len]
+            if '_' in truncated and truncated.rfind('_') > max_len // 2:
+                truncated = truncated[:truncated.rfind('_')]
+            cleaned = truncated.strip('._ ')
+        return cleaned
+
+    def _build_llm_context_filename(
+        self,
+        story_key: str,
+        title: str,
+        workflow_id: int,
+        story_id: int,
+        loop_iteration: int,
+    ) -> str:
+        """Build an easily recognizable title-wise `.md` filename for the LLM context artifact."""
+        safe_key = self._sanitize_filename_part(story_key, max_len=30)
+        safe_title = self._sanitize_filename_part(title, max_len=75) or f"story_{story_id}"
+
+        parts = []
+        if safe_key:
+            parts.append(safe_key)
+        parts.append(safe_title)
+        parts.append(f"wf{workflow_id}")
+        if not safe_key and story_id:
+            parts.append(f"story{story_id}")
+        parts.append(f"iter{loop_iteration}")
+        return "_".join(parts) + ".md"
+
+    @staticmethod
+    def _collect_llm_usage(
+        prompt_text: str,
+        response_text: str,
+        system_instruction: str = "",
+        previous_usage: dict | None = None,
+    ) -> dict:
+        """Read exact token usage from `LLMService.get_last_usage()` with char/4 fallback."""
+        last_usage = None
+        if hasattr(LLMService, "get_last_usage"):
+            last_usage = LLMService.get_last_usage()
+
+        if isinstance(last_usage, dict) and (
+            last_usage.get("total_tokens") or last_usage.get("input_tokens") or last_usage.get("output_tokens")
+        ):
+            in_tok = int(last_usage.get("input_tokens") or 0)
+            out_tok = int(last_usage.get("output_tokens") or 0)
+            tot_tok = int(last_usage.get("total_tokens") or 0) or (in_tok + out_tok)
+            model_name = last_usage.get("model") or ""
+            is_est = bool(last_usage.get("is_estimated", False))
+        else:
+            in_tok = (len(prompt_text or "") + len(system_instruction or "")) // 4
+            out_tok = len(response_text or "") // 4
+            tot_tok = in_tok + out_tok
+            model_name = ""
+            is_est = True
+
+        if previous_usage:
+            return {
+                "model": model_name or previous_usage.get("model", ""),
+                "input_tokens": int(previous_usage.get("input_tokens", 0)) + in_tok,
+                "output_tokens": int(previous_usage.get("output_tokens", 0)) + out_tok,
+                "total_tokens": int(previous_usage.get("total_tokens", 0)) + tot_tok,
+                "is_estimated": bool(previous_usage.get("is_estimated", False) or is_est),
+                "llm_calls": int(previous_usage.get("llm_calls", 1)) + 1,
+            }
+
+        return {
+            "model": model_name,
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "total_tokens": tot_tok,
+            "is_estimated": is_est,
+            "llm_calls": 1,
+        }
+
+    def _save_llm_context_markdown(
+        self, context: dict, prompt: str, system_instruction: str, title: str,
+        description: str, acceptance_criteria: str, repo_names_list: str,
+        impl_map: dict, existing_code_section: str, reference_section: str,
+        rework_section: str, loop_iteration: int, token_usage: dict | None = None
     ) -> str:
         """
-        Saves the formatted input context and raw prompt to backend/scratch/ as Markdown.
-        Creates both a specific run file and overwrites 'latest_developer_prompt.md'.
+        Saves the structured development JSON context and full raw prompt to
+        `backend/llm_context/` as a readable, title-named Markdown file.
         """
         try:
             from app.utils.time_utils import get_ist_now
@@ -103,10 +186,17 @@ class DeveloperAgent(BaseAgent):
 
         story = context.get('story')
         story_id = getattr(story, 'id', None) or (story.get('id', 0) if isinstance(story, dict) else 0)
+        story_key = (
+            getattr(story, 'jira_story_key', None)
+            or getattr(story, 'external_task_id', None)
+            or (story.get('jira_story_key') or story.get('external_task_id') if isinstance(story, dict) else None)
+            or ''
+        )
         workflow_id = context.get('workflow_id', 0)
+        qa_feedback = context.get('qa_feedback')
 
-        scratch_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', 'scratch'))
-        os.makedirs(scratch_dir, exist_ok=True)
+        llm_context_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', 'llm_context'))
+        os.makedirs(llm_context_dir, exist_ok=True)
 
         files_to_modify_val = impl_map.get('files_to_modify', [])
         files_to_modify_str = json.dumps(files_to_modify_val, indent=2) if isinstance(files_to_modify_val, (list, dict)) else str(files_to_modify_val)
@@ -114,12 +204,86 @@ class DeveloperAgent(BaseAgent):
         patterns_found_val = impl_map.get('patterns_found', [])
         patterns_found_str = json.dumps(patterns_found_val, indent=2) if isinstance(patterns_found_val, (list, dict)) else str(patterns_found_val)
 
-        md_content = f"""# 🚀 DEVAA Developer Agent — LLM Input Context
+        target_repos_list = [
+            line.strip().lstrip('-').strip()
+            for line in (repo_names_list or '').splitlines()
+            if line.strip()
+        ]
+        est_input_tokens = (len(prompt or "") + len(system_instruction or "")) // 4
+        if token_usage:
+            in_tok = int(token_usage.get("input_tokens", 0) or 0)
+            out_tok = int(token_usage.get("output_tokens", 0) or 0)
+            tot_tok = int(token_usage.get("total_tokens", 0) or 0) or (in_tok + out_tok)
+            is_est = bool(token_usage.get("is_estimated", False))
+            prefix = "~" if is_est else ""
+            suffix = " (estimated)" if is_est else ""
+            calls_note = f" across {token_usage['llm_calls']} LLM calls" if token_usage.get("llm_calls", 1) > 1 else ""
+            total_tokens_display = f"{prefix}{tot_tok:,}{suffix}{calls_note}"
+            input_tokens_display = f"{prefix}{in_tok:,}{suffix}"
+            output_tokens_display = f"{prefix}{out_tok:,}{suffix}"
+            model_display = token_usage.get("model") or "N/A"
+        else:
+            in_tok = est_input_tokens
+            out_tok = 0
+            tot_tok = est_input_tokens
+            is_est = True
+            total_tokens_display = f"~{est_input_tokens:,} (estimated input; awaiting LLM response)"
+            input_tokens_display = f"~{est_input_tokens:,} (estimated)"
+            output_tokens_display = "Pending..."
+            model_display = "Pending..."
+
+        development_payload = {
+            "generated_at_ist": timestamp,
+            "workflow_id": workflow_id,
+            "story_id": story_id,
+            "story_key": story_key or None,
+            "title": title,
+            "description": description or "",
+            "acceptance_criteria": acceptance_criteria or "",
+            "loop_iteration": loop_iteration,
+            "target_repositories": target_repos_list,
+            "implementation_map": {
+                "context_summary": impl_map.get('context_summary', ''),
+                "files_to_modify": files_to_modify_val,
+                "patterns_found": patterns_found_val,
+                "implementation_notes": impl_map.get('implementation_notes', ''),
+            },
+            "qa_feedback": qa_feedback or None,
+            "llm_request": {
+                "agent_name": self.agent_name,
+                "model": token_usage.get("model") if token_usage else None,
+                "expect_json": True,
+                "system_instruction": system_instruction,
+                "prompt_chars": len(prompt),
+                "estimated_input_tokens": est_input_tokens,
+                "input_tokens": in_tok,
+                "output_tokens": out_tok if token_usage else None,
+                "total_tokens": tot_tok,
+                "tokens_estimated": is_est,
+                "llm_calls": token_usage.get("llm_calls", 1) if token_usage else 0,
+            },
+        }
+        payload_json_str = json.dumps(development_payload, indent=2, ensure_ascii=False, default=str)
+
+        md_content = f"""# 🚀 DEVAA Developer Agent — LLM Development Context
 - **Generated At**: {timestamp} (IST)
+- **Story Key**: {story_key or 'N/A'}
+- **Story Title**: {title}
 - **Workflow ID**: #{workflow_id}
-- **Story ID**: #{story_id} ({title})
+- **Story ID**: #{story_id}
 - **Iteration**: {loop_iteration}
-- **Total Prompt Characters**: {len(prompt)} chars (~{len(prompt)//4} tokens)
+- **Model Used**: {model_display}
+- **Total Tokens**: {total_tokens_display}
+- **Input (Prompt) Tokens**: {input_tokens_display}
+- **Output (Completion) Tokens**: {output_tokens_display}
+- **Total Prompt Characters**: {len(prompt):,} chars (~{est_input_tokens:,} est. input tokens)
+
+---
+
+## 📦 Structured Development Payload JSON (Sent to LLM)
+```json
+{payload_json_str}
+```
 
 ---
 
@@ -177,17 +341,24 @@ class DeveloperAgent(BaseAgent):
 {prompt}
 ```
 """
-        run_filename = f"developer_prompt_wf_{workflow_id}_story_{story_id}_iter_{loop_iteration}.md"
-        run_filepath = os.path.join(scratch_dir, run_filename)
+        run_filename = self._build_llm_context_filename(
+            story_key=story_key,
+            title=title,
+            workflow_id=workflow_id,
+            story_id=story_id,
+            loop_iteration=loop_iteration,
+        )
+        run_filepath = os.path.join(llm_context_dir, run_filename)
         with open(run_filepath, "w", encoding="utf-8") as f:
             f.write(md_content)
 
-        latest_filepath = os.path.join(scratch_dir, "latest_developer_prompt.md")
-        with open(latest_filepath, "w", encoding="utf-8") as f:
-            f.write(md_content)
-
-        self.logger.info(f"[DeveloperAgent] Saved prompt markdown to {run_filepath} and {latest_filepath}")
+        self.logger.info(f"[DeveloperAgent] Saved LLM context markdown to {run_filepath}")
         return run_filepath
+
+    def _save_prompt_to_scratch(self, *args, **kwargs) -> str:
+        """Backward-compatible alias delegating to `_save_llm_context_markdown`."""
+        kwargs.setdefault("system_instruction", "You are a senior software developer. Respond ONLY with valid JSON.")
+        return self._save_llm_context_markdown(*args, **kwargs)
 
     def _execute(self, context: dict) -> AgentResult:
         story = context.get('story')
@@ -254,8 +425,58 @@ class DeveloperAgent(BaseAgent):
             if repo_files:
                 existing_code_section = "EXISTING REPOSITORY CODE CONTEXT:\n"
                 for fpath, fcontent in repo_files.items():
-                    if fpath.endswith(('.py', '.js', '.ts', '.html', '.json')) and len(fcontent) < 4000:
+                    if fpath.endswith(('.py', '.js', '.jsx', '.ts', '.tsx', '.html', '.json')) and len(fcontent) < 4000:
                         existing_code_section += f"\n--- FILE: {fpath} ---\n{fcontent}\n"
+
+        # ── Read FULL current contents of target files from workspace disk ──
+        # Prevents partial RAG snippets from causing accidental deletions during full_content rewrites.
+        repo_dir_map = impl_map.get('repo_dir_map', {}) or context.get('repo_dir_map', {}) or {}
+        primary_repo_dir = impl_map.get('repo_dir') or context.get('workspace_dir')
+        full_target_sections = []
+        total_full_chars = 0
+        max_total_full_chars = 80000
+        seen_target_keys = set()
+
+        for mod_entry in impl_map.get('files_to_modify', []):
+            if not isinstance(mod_entry, dict):
+                continue
+            rel_file = (mod_entry.get('file') or '').strip()
+            t_repo = (mod_entry.get('target_repo') or '').strip()
+            if not rel_file:
+                continue
+            dedup_key = (t_repo, rel_file)
+            if dedup_key in seen_target_keys:
+                continue
+            seen_target_keys.add(dedup_key)
+
+            resolved_dir = repo_dir_map.get(t_repo) if t_repo and t_repo in repo_dir_map else primary_repo_dir
+            if not resolved_dir:
+                continue
+            abs_target = os.path.join(resolved_dir, rel_file.replace('/', os.sep))
+            if not os.path.isfile(abs_target):
+                continue
+            try:
+                with open(abs_target, 'r', encoding='utf-8', errors='replace') as fh:
+                    file_text = fh.read()
+                if len(file_text) > 25000:
+                    file_text = file_text[:25000] + "\n... [TRUNCATED AT 25000 CHARS]"
+                if total_full_chars + len(file_text) > max_total_full_chars:
+                    break
+                total_full_chars += len(file_text)
+                repo_label = f"[{t_repo}] " if t_repo else ""
+                full_target_sections.append(f"--- FULL FILE: {repo_label}{rel_file} ---\n{file_text}")
+            except Exception as read_err:
+                self.logger.warning(f"[DeveloperAgent] Could not read full target file {rel_file}: {read_err}")
+
+        repo_contracts = impl_map.get('repo_contracts', '')
+        if repo_contracts:
+            existing_code_section = f"REPOSITORY TREE & API/EXPORT CONTRACTS:\n{repo_contracts}\n\n{existing_code_section}".strip()
+
+        if full_target_sections:
+            existing_code_section += (
+                "\n\nFULL CURRENT TARGET FILES (READ DIRECTLY FROM WORKSPACE — PRESERVE ALL UNRELATED EXISTING CODE):\n"
+                + "\n\n".join(full_target_sections)
+            )
 
         # ── RAG Query for Reference Sources (Jira Attachments, Git Links, KB) ──
         reference_section = ""
@@ -316,48 +537,80 @@ class DeveloperAgent(BaseAgent):
             except Exception as e:
                 self.logger.warning(f"[DeveloperAgent] Failed to persist prompt to step_record in DB: {e}")
 
-        # ── 2. Save formatted context and raw prompt to backend/scratch/ Markdown ──
-        try:
-            self._save_prompt_to_scratch(
-                context=context,
-                prompt=prompt,
-                title=title,
-                description=description,
-                acceptance_criteria=acceptance_criteria,
-                repo_names_list=repo_names_list,
-                impl_map=impl_map,
-                existing_code_section=existing_code_section,
-                reference_section=reference_section,
-                rework_section=rework_section,
-                loop_iteration=loop_iteration
-            )
-        except Exception as scratch_err:
-            self.logger.warning(f"[DeveloperAgent] Failed to save prompt to scratch directory: {scratch_err}")
+        system_instruction = "You are a senior software developer. Respond ONLY with valid JSON."
 
+        def _persist_llm_context_md(token_usage: dict | None = None):
+            try:
+                self._save_llm_context_markdown(
+                    context=context,
+                    prompt=prompt,
+                    system_instruction=system_instruction,
+                    title=title,
+                    description=description,
+                    acceptance_criteria=acceptance_criteria,
+                    repo_names_list=repo_names_list,
+                    impl_map=impl_map,
+                    existing_code_section=existing_code_section,
+                    reference_section=reference_section,
+                    rework_section=rework_section,
+                    loop_iteration=loop_iteration,
+                    token_usage=token_usage,
+                )
+            except Exception as ctx_err:
+                self.logger.warning(f"[DeveloperAgent] Failed to save LLM context markdown: {ctx_err}")
+
+        # ── 2. Save structured JSON context & raw prompt to backend/llm_context/ Markdown ──
+        _persist_llm_context_md(token_usage=None)
+
+        token_usage = None
         try:
             llm_response = LLMService.generate_response(
                 prompt=prompt,
-                system_instruction="You are a senior software developer. Respond ONLY with valid JSON.",
-                agent_name="Developer"
+                system_instruction=system_instruction,
+                agent_name="Developer",
+                expect_json=True
             )
+            token_usage = self._collect_llm_usage(prompt, llm_response, system_instruction)
 
-            import json
-            llm_response = llm_response.strip()
-            if llm_response.startswith("```"):
-                llm_response = llm_response.split("```")[1]
-                if llm_response.startswith("json"):
-                    llm_response = llm_response[4:]
+            try:
+                parsed = parse_llm_json(llm_response)
+            except ValueError as parse_err:
+                self.logger.warning(f"[DeveloperAgent] Initial JSON parse failed ({parse_err}); attempting 1-shot JSON repair...")
+                repair_sys = "You are a strict JSON syntax repair tool. Respond ONLY with valid JSON."
+                repair_prompt = (
+                    "Fix the syntax of the following invalid JSON so that it is strictly valid JSON "
+                    "matching the required schema (summary, pr_descriptions, changes, total_files_changed, ready_for_validation). "
+                    "Do NOT remove or truncate any code in `full_content`. Respond ONLY with valid JSON:\n\n"
+                    f"{llm_response}"
+                )
+                repaired_response = LLMService.generate_response(
+                    prompt=repair_prompt,
+                    system_instruction=repair_sys,
+                    agent_name="Developer",
+                    expect_json=True
+                )
+                token_usage = self._collect_llm_usage(
+                    repair_prompt,
+                    repaired_response,
+                    repair_sys,
+                    previous_usage=token_usage,
+                )
+                parsed = parse_llm_json(repaired_response)
 
-            parsed = json.loads(llm_response)
+            # Update top-of-file token counts in backend/llm_context/ with actual LLM usage
+            _persist_llm_context_md(token_usage=token_usage)
 
             summary = parsed.get('summary', '')
             pr_descriptions = parsed.get('pr_descriptions', {})
             changes = parsed.get('changes', [])
 
             # Write changes to the correct repo directory (multi-repo routing)
-            import os, re
-            repo_dir_map = impl_map.get('repo_dir_map', {})
+            repo_dir_map = impl_map.get('repo_dir_map', {}) or context.get('repo_dir_map', {}) or {}
             primary_repo_dir = impl_map.get('repo_dir') or context.get('workspace_dir')
+            dir_to_repo_name = {os.path.normpath(v): k for k, v in repo_dir_map.items() if v}
+            preservation_warnings = []
+            last_used_repo_dir = primary_repo_dir
+            last_used_repo_name = next(iter(repo_dir_map.keys()), '') if repo_dir_map else ''
 
             for c in changes:
                 rf = c.get('file')
@@ -376,6 +629,9 @@ class DeveloperAgent(BaseAgent):
                     self.logger.warning(f"[DeveloperAgent] repo_dir not found for change {rf} (target_repo={c_target_repo}), skipping write.")
                     continue
 
+                last_used_repo_dir = repo_dir
+                last_used_repo_name = c_target_repo or dir_to_repo_name.get(os.path.normpath(repo_dir), last_used_repo_name)
+
                 full_p = os.path.join(repo_dir, rf)
                 if action == 'delete':
                     if os.path.exists(full_p):
@@ -387,16 +643,26 @@ class DeveloperAgent(BaseAgent):
                 elif action in ('create', 'modify'):
                     cnt = c.get('full_content') or c.get('code_snippet')
                     if cnt:
-                        if action == 'modify' and os.path.exists(full_p) and rf.endswith(('.py', '.js', '.ts')):
+                        if action == 'modify' and os.path.exists(full_p) and rf.endswith(('.py', '.js', '.jsx', '.ts', '.tsx')):
                             try:
                                 with open(full_p, 'r', encoding='utf-8', errors='replace') as f_old:
                                     old_text = f_old.read()
                                 if rf.endswith('.py'):
                                     old_defs = set(re.findall(r'(?:def|class)\s+([a-zA-Z0-9_]+)\s*[\(:]', old_text))
                                     new_defs = set(re.findall(r'(?:def|class)\s+([a-zA-Z0-9_]+)\s*[\(:]', cnt))
-                                    missing_defs = old_defs - new_defs
+                                    missing_defs = sorted(old_defs - new_defs)
                                     if missing_defs:
-                                        self.logger.warning(f"[DeveloperAgent] Preservation Notice: {missing_defs} not found in {rf}.")
+                                        msg = f"Existing Python symbols {missing_defs} removed from '{rf}'"
+                                        preservation_warnings.append(msg)
+                                        self.logger.warning(f"[DeveloperAgent] Preservation Notice: {msg}")
+                                else:
+                                    old_exports = set(re.findall(r'export\s+(?:default\s+)?(?:async\s+)?(?:function|const|class)\s+([a-zA-Z0-9_]+)', old_text))
+                                    new_exports = set(re.findall(r'export\s+(?:default\s+)?(?:async\s+)?(?:function|const|class)\s+([a-zA-Z0-9_]+)', cnt))
+                                    missing_exports = sorted(old_exports - new_exports)
+                                    if missing_exports:
+                                        msg = f"Existing JS/TS exports {missing_exports} removed from '{rf}'"
+                                        preservation_warnings.append(msg)
+                                        self.logger.warning(f"[DeveloperAgent] Preservation Notice: {msg}")
                             except Exception as guard_err:
                                 self.logger.warning(f"[DeveloperAgent] Preservation check warning: {guard_err}")
 
@@ -409,7 +675,7 @@ class DeveloperAgent(BaseAgent):
                 'readme' in (c.get('file') or '').lower()
                 for c in changes
             )
-            if not readme_in_changes and repo_dir and os.path.exists(repo_dir):
+            if not readme_in_changes and last_used_repo_dir and os.path.exists(last_used_repo_dir):
                 try:
                     changelog_entry = (
                         f"\n\n## Changelog & Recent Updates\n\n"
@@ -417,7 +683,7 @@ class DeveloperAgent(BaseAgent):
                         f"{description[:600] if description else 'No description provided.'}\n\n"
                         f"**Acceptance Criteria:**\n{acceptance_criteria[:400] if acceptance_criteria else 'N/A'}\n"
                     )
-                    readme_path = os.path.join(repo_dir, 'README.md')
+                    readme_path = os.path.join(last_used_repo_dir, 'README.md')
                     if os.path.exists(readme_path):
                         with open(readme_path, 'r', encoding='utf-8', errors='replace') as f_in:
                             existing_readme = f_in.read()
@@ -426,14 +692,17 @@ class DeveloperAgent(BaseAgent):
                     new_readme = existing_readme.rstrip() + changelog_entry
                     with open(readme_path, 'w', encoding='utf-8') as f_out:
                         f_out.write(new_readme)
-                    changes.append({
+                    readme_change = {
                         "file": "README.md",
                         "action": "modify",
                         "description": f"Auto-generated changelog entry for: {title}",
                         "code_snippet": changelog_entry,
                         "full_content": new_readme,
                         "satisfies_criteria": ["README documentation updated"]
-                    })
+                    }
+                    if last_used_repo_name:
+                        readme_change["target_repo"] = last_used_repo_name
+                    changes.append(readme_change)
                     self.logger.info(f"[DeveloperAgent] README.md auto-updated for story: {title}")
                 except Exception as readme_err:
                     self.logger.warning(f"[DeveloperAgent] README.md update failed: {readme_err}")
@@ -462,6 +731,7 @@ class DeveloperAgent(BaseAgent):
             return AgentResult(
                 success=True,
                 prompt=prompt,
+                token_count=int(token_usage.get("total_tokens", 0)) if token_usage else 0,
                 output={
                     "summary": summary,
                     "pr_descriptions": pr_descriptions,
@@ -469,7 +739,9 @@ class DeveloperAgent(BaseAgent):
                     "total_files_changed": parsed.get('total_files_changed', len(changes)),
                     "ready_for_validation": parsed.get('ready_for_validation', True),
                     "loop_iteration": loop_iteration,
-                    "repo_dir": repo_dir
+                    "repo_dir": last_used_repo_dir,
+                    "repo_dir_map": repo_dir_map,
+                    "preservation_warnings": preservation_warnings
                 }
             )
 

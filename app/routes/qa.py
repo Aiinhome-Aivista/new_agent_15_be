@@ -135,6 +135,108 @@ def qa_approved():
 
 
 
+def _collect_pr_targets(pr, story, default_base_branch: str, default_repo_url: str = '') -> list:
+    """
+    Collect all GitHub Pull Request targets associated with a PullRequest row
+    (primary and optional secondary repository PRs).
+    """
+    repo_details = getattr(story, 'repository_details', None)
+    if isinstance(repo_details, str):
+        try:
+            import json
+            repo_details = json.loads(repo_details)
+        except Exception:
+            repo_details = []
+    story_branch = getattr(story, 'source_branch', None)
+
+    def _resolve_branch(repo_idx: int) -> str:
+        if isinstance(repo_details, list) and len(repo_details) > repo_idx and isinstance(repo_details[repo_idx], dict):
+            if repo_details[repo_idx].get('branch'):
+                return str(repo_details[repo_idx]['branch']).strip()
+        if story_branch:
+            return str(story_branch).strip()
+        return default_base_branch
+
+    targets = []
+    if pr.pr_number and pr.pr_url and pr.pr_url != 'skipped':
+        repo_url = pr.pr_url.split('/pull/')[0] if '/pull/' in pr.pr_url else default_repo_url
+        targets.append({
+            "key": "primary",
+            "repo_name": pr.repo_name or "Primary Repository",
+            "pr_number": pr.pr_number,
+            "pr_url": pr.pr_url,
+            "repo_url": repo_url,
+            "branch_name": pr.branch_name,
+            "base_branch": _resolve_branch(0),
+        })
+
+    if pr.secondary_pr_number and pr.secondary_pr_url and pr.secondary_pr_url != 'skipped':
+        sec_repo_url = pr.secondary_pr_url.split('/pull/')[0] if '/pull/' in pr.secondary_pr_url else default_repo_url
+        targets.append({
+            "key": "secondary",
+            "repo_name": pr.secondary_repo_name or "Secondary Repository",
+            "pr_number": pr.secondary_pr_number,
+            "pr_url": pr.secondary_pr_url,
+            "repo_url": sec_repo_url,
+            "branch_name": pr.secondary_branch_name or pr.branch_name,
+            "base_branch": _resolve_branch(1),
+        })
+
+    return targets
+
+
+def _merge_single_pr_target(gh_service, target: dict, commit_title: str, commit_msg: str) -> dict:
+    """
+    Merge one GitHub PR target cleanly, treating already-merged PRs as satisfied
+    and attempting auto-sync/rebase once on 405/409/conflict errors.
+    """
+    repo_url = target["repo_url"]
+    pr_number = target["pr_number"]
+    base_branch = target["base_branch"]
+    branch_name = target["branch_name"]
+
+    pr_details = gh_service.get_pr_details(repo_url, pr_number)
+    if pr_details.get("merged"):
+        logger.info(f"[QA] PR #{pr_number} ({target['repo_name']}) is already merged on GitHub.")
+        return {"merged": True, "already_merged": True, "message": "Already merged on GitHub"}
+
+    merge_res = gh_service.merge_pr(
+        repo_url=repo_url,
+        pr_number=pr_number,
+        commit_title=commit_title,
+        commit_message=commit_msg,
+        merge_method="squash"
+    )
+
+    if not merge_res.get("merged") and (
+        merge_res.get("status_code") in (405, 409) or
+        "conflict" in str(merge_res.get("error", "")).lower()
+    ):
+        # Re-check in case 405 happened because PR was already merged
+        pr_details_retry = gh_service.get_pr_details(repo_url, pr_number)
+        if pr_details_retry.get("merged"):
+            return {"merged": True, "already_merged": True, "message": "Already merged on GitHub"}
+
+        if branch_name:
+            logger.info(f"[QA] Merge conflict/block for PR #{pr_number} ({target['repo_name']}). Attempting auto-sync with '{base_branch}'...")
+            sync_res = gh_service.sync_feature_branch_with_base(
+                repo_url=repo_url,
+                branch_name=branch_name,
+                base_branch=base_branch
+            )
+            if sync_res.get("success"):
+                logger.info(f"[QA] Auto-sync succeeded for {target['repo_name']}. Retrying squash merge for PR #{pr_number}...")
+                merge_res = gh_service.merge_pr(
+                    repo_url=repo_url,
+                    pr_number=pr_number,
+                    commit_title=commit_title,
+                    commit_message=commit_msg,
+                    merge_method="squash"
+                )
+
+    return merge_res
+
+
 @qa_bp.route('/<int:story_id>/decision', methods=['POST'])
 @require_auth
 @require_role(['QA Reviewer'])
@@ -170,82 +272,97 @@ def submit_qa_decision(story_id):
     if not pr:
         return api_response(404, False, "No open PR found for this story.")
 
+    from app.services.github_service import GitHubService
+    from flask import current_app
+
+    default_base_branch = current_app.config.get('GITHUB_DEFAULT_BASE_BRANCH', 'main')
+    default_repo_url = current_app.config.get('GITHUB_BASE_URL', '')
+    all_targets = _collect_pr_targets(pr, story, default_base_branch, default_repo_url)
+
     # Delegate to approve/reject endpoints via internal logic
-    github_merge_result = None
+    merged_prs = []
     if decision == 'approved':
-        # Execute real GitHub merge to target base branch
-        if pr.pr_number:
+        requested_targets = data.get('merge_targets')
+        if requested_targets is not None and all_targets:
+            if not isinstance(requested_targets, list) or len(requested_targets) == 0:
+                return api_response(400, False, "Select at least one PR to merge.")
+            requested_set = {str(t).strip().lower() for t in requested_targets}
+            selected_targets = [t for t in all_targets if t['key'] in requested_set]
+            if not selected_targets:
+                return api_response(400, False, "No matching PR targets found for selection.")
+        else:
+            # Default: merge ALL associated repository PRs together
+            selected_targets = all_targets
+
+        failed_prs = []
+        story_key = story.jira_story_key or f"STORY-{story.id}"
+
+        for target in selected_targets:
             try:
-                from app.services.github_service import GitHubService
-                from flask import current_app
-                repo_url = pr.pr_url.split('/pull/')[0] if (pr.pr_url and '/pull/' in pr.pr_url) else current_app.config.get('GITHUB_BASE_URL', '')
-                gh_service = GitHubService.from_app_config(repo_url)
-                
-                # Determine base branch
-                base_branch = current_app.config.get('GITHUB_DEFAULT_BASE_BRANCH', 'main')
-                repo_details = getattr(story, 'repository_details', None)
-                if isinstance(repo_details, list) and len(repo_details) > 0 and isinstance(repo_details[0], dict):
-                    base_branch = repo_details[0].get('branch') or base_branch
-                if getattr(story, 'source_branch', None):
-                    base_branch = str(story.source_branch).strip()
-
-                commit_title = f"feat({story.jira_story_key or f'STORY-{story.id}'}): {story.title} (PR #{pr.pr_number})"
+                gh_service = GitHubService.from_app_config(target["repo_url"])
+                commit_title = f"feat({story_key}): {story.title} (PR #{target['pr_number']})"
                 commit_msg = f"Approved by QA Reviewer #{request.current_user.id}.\nDEVAA Automated Implementation."
+                merge_res = _merge_single_pr_target(gh_service, target, commit_title, commit_msg)
 
-                github_merge_result = gh_service.merge_pr(
-                    repo_url=repo_url,
-                    pr_number=pr.pr_number,
-                    commit_title=commit_title,
-                    commit_message=commit_msg,
-                    merge_method="squash"
-                )
-
-                # Option 1: Auto-rebase / sync if merge conflicts or head behind
-                if not github_merge_result.get("merged") and (
-                    github_merge_result.get("status_code") in (405, 409) or
-                    "conflict" in str(github_merge_result.get("error", "")).lower()
-                ):
-                    logger.info(f"[QA] Merge conflict or block detected for PR #{pr.pr_number}. Attempting auto-sync with base '{base_branch}'...")
-                    sync_res = gh_service.sync_feature_branch_with_base(
-                        repo_url=repo_url,
-                        branch_name=pr.branch_name,
-                        base_branch=base_branch
-                    )
-                    if sync_res.get("success"):
-                        logger.info(f"[QA] Auto-sync succeeded! Retrying squash merge for PR #{pr.pr_number}...")
-                        github_merge_result = gh_service.merge_pr(
-                            repo_url=repo_url,
-                            pr_number=pr.pr_number,
-                            commit_title=commit_title,
-                            commit_message=commit_msg,
-                            merge_method="squash"
-                        )
-
-                # ── CRITICAL GUARD (Suggestion C): Block false merges ──
-                if not github_merge_result.get("merged"):
-                    err_msg = github_merge_result.get("error", "Merge failed on GitHub")
-                    logger.warning(f"[QA] Merge blocked for PR #{pr.pr_number}: {err_msg}")
-                    
-                    try:
-                        from app.models.devaa_models import PipelineLog
-                        p_log = PipelineLog(
-                            story_id=story_id,
-                            workflow_id=pr.workflow_id,
-                            agent='QA Reviewer',
-                            level='error',
-                            message=f"❌ Merge Blocked on GitHub: {err_msg}. PR #{pr.pr_number} remains open."
-                        )
-                        db.session.add(p_log)
-                        db.session.commit()
-                    except Exception:
-                        pass
-
-                    return api_response(409, False, f"Merge failed on GitHub: {err_msg}")
-
-                logger.info(f"[QA] Successfully merged PR #{pr.pr_number} into target base branch on GitHub.")
+                if merge_res.get("merged"):
+                    merged_prs.append({
+                        "key": target["key"],
+                        "repo_name": target["repo_name"],
+                        "pr_number": target["pr_number"],
+                        "pr_url": target["pr_url"],
+                        "already_merged": bool(merge_res.get("already_merged", False)),
+                    })
+                    logger.info(f"[QA] Merged PR #{target['pr_number']} ({target['repo_name']}) into {target['base_branch']}.")
+                else:
+                    err_msg = merge_res.get("error", "Merge failed on GitHub")
+                    failed_prs.append({
+                        "key": target["key"],
+                        "repo_name": target["repo_name"],
+                        "pr_number": target["pr_number"],
+                        "pr_url": target["pr_url"],
+                        "error": err_msg,
+                    })
+                    logger.warning(f"[QA] Merge blocked for PR #{target['pr_number']} ({target['repo_name']}): {err_msg}")
             except Exception as gh_err:
-                logger.error(f"[QA] Error calling GitHub merge API: {gh_err}")
-                return api_response(500, False, f"GitHub API error during merge: {gh_err}")
+                logger.error(f"[QA] Error calling GitHub merge API for {target['repo_name']} #{target['pr_number']}: {gh_err}")
+                failed_prs.append({
+                    "key": target["key"],
+                    "repo_name": target["repo_name"],
+                    "pr_number": target["pr_number"],
+                    "pr_url": target["pr_url"],
+                    "error": str(gh_err),
+                })
+
+        # ── CRITICAL GUARD: Block DONE transition if ANY selected PR failed to merge ──
+        if failed_prs:
+            merged_summary = ", ".join(f"{m['repo_name']} #{m['pr_number']}" for m in merged_prs) or "none"
+            failed_summary = "; ".join(f"{f['repo_name']} #{f['pr_number']}: {f['error']}" for f in failed_prs)
+            try:
+                from app.models.devaa_models import PipelineLog
+                p_log = PipelineLog(
+                    story_id=story_id,
+                    workflow_id=pr.workflow_id,
+                    agent='QA Reviewer',
+                    level='error',
+                    message=f"❌ Merge Blocked on GitHub ({failed_summary}). Merged: {merged_summary}. Story remains in QA-TESTING."
+                )
+                db.session.add(p_log)
+                db.session.commit()
+            except Exception:
+                pass
+
+            return jsonify({
+                "status_code": 409,
+                "is_success": False,
+                "message": f"Merge failed for: {failed_summary}",
+                "error": f"Merge failed for: {failed_summary}",
+                "details": f"Merged: [{merged_summary}]. Failed: [{failed_summary}]. Use Re-sync or resolve on GitHub and retry Approve & Merge.",
+                "story_id": story_id,
+                "can_resync": True,
+                "merged_prs": merged_prs,
+                "failed_prs": failed_prs,
+                "data": None,
+            }), 409
 
         pr.pr_status = 'merged'
         from datetime import datetime
@@ -265,10 +382,14 @@ def submit_qa_decision(story_id):
         except Exception as purge_err:
             logger.warning(f"[QA] Could not purge workflow overlay: {purge_err}")
 
-        # Live pipeline log for merge
+        # Live pipeline log for all merged PRs
         try:
             from app.models.devaa_models import PipelineLog
-            msg = f"🔀 GitHub PR #{pr.pr_number} successfully merged into main branch."
+            if merged_prs:
+                pr_labels = ", ".join(f"{m['repo_name']} #{m['pr_number']}" for m in merged_prs)
+                msg = f"🔀 GitHub PR(s) successfully merged into base branch: {pr_labels}."
+            else:
+                msg = f"🔀 GitHub PR #{pr.pr_number} successfully marked merged."
             p_log = PipelineLog(story_id=story_id, workflow_id=pr.workflow_id, agent='QA Reviewer', level='success', message=msg)
             db.session.add(p_log)
         except Exception:
@@ -278,25 +399,20 @@ def submit_qa_decision(story_id):
         story.status = 'TO-DO'
         new_status = 'TO-DO'
 
-        # Close rejected PR on GitHub so no unmerged/stale PR hangs open
-        try:
-            from app.services.github_service import GitHubService
-            from flask import current_app as _app
-            repo_url = _app.config.get('GITHUB_REPO_URL')
-            if pr.pr_url and '/pull/' in pr.pr_url:
-                repo_url = pr.pr_url.split('/pull/')[0]
-            if repo_url and pr.pr_number:
-                gh_service = GitHubService.from_app_config(repo_url)
-                close_comment = (
-                    f"⛔ **QA Review: Changes Rejected by DEVAA Reviewer**\n\n"
-                    f"**Reviewer:** {getattr(request.current_user, 'username', 'QA')}\n"
-                    f"**Feedback:** {comments or 'Rejection during QA review.'}\n\n"
-                    f"PR closed to maintain a clean repository state for subsequent rework."
-                )
-                gh_service.close_pr(repo_url, pr.pr_number, comment=close_comment)
-                logger.info(f"[QA] Successfully closed rejected GitHub PR #{pr.pr_number}")
-        except Exception as gh_close_err:
-            logger.warning(f"[QA] Failed to close rejected GitHub PR #{pr.pr_number}: {gh_close_err}")
+        # Close ALL rejected PRs (primary + secondary) on GitHub so no stale PR hangs open
+        close_comment = (
+            f"⛔ **QA Review: Changes Rejected by DEVAA Reviewer**\n\n"
+            f"**Reviewer:** {getattr(request.current_user, 'username', 'QA')}\n"
+            f"**Feedback:** {comments or 'Rejection during QA review.'}\n\n"
+            f"PR closed to maintain a clean repository state for subsequent rework."
+        )
+        for target in all_targets:
+            try:
+                gh_service = GitHubService.from_app_config(target["repo_url"])
+                gh_service.close_pr(target["repo_url"], target["pr_number"], comment=close_comment)
+                logger.info(f"[QA] Successfully closed rejected GitHub PR #{target['pr_number']} ({target['repo_name']})")
+            except Exception as gh_close_err:
+                logger.warning(f"[QA] Failed to close rejected GitHub PR #{target['pr_number']} ({target['repo_name']}): {gh_close_err}")
 
         # Purge ChromaDB overlay so rejected changes do not linger
         try:
@@ -376,6 +492,7 @@ def submit_qa_decision(story_id):
         "story_id": story_id,
         "story_status": new_status,
         "pr_status": pr.pr_status,
+        "merged_prs": merged_prs if decision == 'approved' else [],
         "is_rework": decision == 'rejected'
     })
 
@@ -464,27 +581,42 @@ def resync_story_branch(story_id):
 
     from app.services.github_service import GitHubService
     from flask import current_app
-    repo_url = pr.pr_url.split('/pull/')[0] if (pr.pr_url and '/pull/' in pr.pr_url) else current_app.config.get('GITHUB_BASE_URL', '')
-    gh_service = GitHubService.from_app_config(repo_url)
+    default_base_branch = current_app.config.get('GITHUB_DEFAULT_BASE_BRANCH', 'main')
+    default_repo_url = current_app.config.get('GITHUB_BASE_URL', '')
+    targets = _collect_pr_targets(pr, story, default_base_branch, default_repo_url)
+    if not targets:
+        targets = [{
+            "key": "primary",
+            "repo_name": pr.repo_name or "Primary Repository",
+            "repo_url": default_repo_url,
+            "branch_name": pr.branch_name,
+            "base_branch": default_base_branch,
+        }]
 
-    base_branch = current_app.config.get('GITHUB_DEFAULT_BASE_BRANCH', 'main')
-    repo_details = getattr(story, 'repository_details', None)
-    if isinstance(repo_details, list) and len(repo_details) > 0 and isinstance(repo_details[0], dict):
-        base_branch = repo_details[0].get('branch') or base_branch
-    if getattr(story, 'source_branch', None):
-        base_branch = str(story.source_branch).strip()
+    sync_results = []
+    all_succeeded = True
+    for target in targets:
+        gh_service = GitHubService.from_app_config(target["repo_url"])
+        res = gh_service.sync_feature_branch_with_base(
+            repo_url=target["repo_url"],
+            branch_name=target["branch_name"],
+            base_branch=target["base_branch"]
+        )
+        sync_results.append({
+            "repo_name": target["repo_name"],
+            "branch_name": target["branch_name"],
+            "base_branch": target["base_branch"],
+            "sync_result": res,
+        })
+        if not res.get("success"):
+            all_succeeded = False
 
-    sync_result = gh_service.sync_feature_branch_with_base(
-        repo_url=repo_url,
-        branch_name=pr.branch_name,
-        base_branch=base_branch
-    )
-
-    status_code = 200 if sync_result.get('success') else 409
+    status_code = 200 if all_succeeded else 409
     return jsonify({
         "story_id": story_id,
         "branch_name": pr.branch_name,
-        "base_branch": base_branch,
-        "sync_result": sync_result
+        "base_branch": targets[0]["base_branch"],
+        "sync_result": sync_results[0]["sync_result"] if sync_results else {},
+        "sync_results": sync_results,
     }), status_code
 

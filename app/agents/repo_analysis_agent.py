@@ -17,6 +17,65 @@ import json
 import subprocess
 from app.agents.base_agent import BaseAgent, AgentResult
 from app.services.llm_service import LLMService
+from app.utils.json_utils import parse_llm_json
+
+
+def _extract_repo_contracts(repo_name: str, rel_files: list, repo_dir: str) -> str:
+    """
+    Build a compact summary of repository file tree, backend routes/models,
+    and frontend exports/API calls so RepoAnalysis and DeveloperAgent have
+    accurate cross-file and cross-repo visibility.
+    """
+    if not rel_files:
+        return ""
+
+    lines = [f"### Repository Structure & Contracts: `{repo_name}`"]
+    sorted_files = sorted(rel_files)
+    shown_files = sorted_files[:60]
+    lines.append("Files: " + ", ".join(shown_files) + (f" ... (+{len(sorted_files) - 60} more)" if len(sorted_files) > 60 else ""))
+
+    contract_lines = []
+    for rel in sorted_files:
+        if not rel.endswith(('.py', '.js', '.jsx', '.ts', '.tsx')):
+            continue
+        abs_p = os.path.join(repo_dir, rel.replace('/', os.sep))
+        try:
+            with open(abs_p, 'r', encoding='utf-8', errors='replace') as fh:
+                src = fh.read()
+        except Exception:
+            continue
+
+        if rel.endswith('.py'):
+            bp_prefixes = re.findall(r"Blueprint\([^)]*url_prefix\s*=\s*['\"]([^'\"]+)['\"]", src)
+            routes = re.findall(r"@[\w.]+\.route\(\s*['\"]([^'\"]*)['\"](?:[^)]*methods\s*=\s*(\[[^\]]+\]))?", src)
+            defs = re.findall(r"^(?:class|def)\s+([a-zA-Z_][a-zA-Z0-9_]*)", src, re.MULTILINE)
+            parts = []
+            if bp_prefixes:
+                parts.append(f"prefix={bp_prefixes[0]}")
+            if routes:
+                r_fmt = [f"{r[1] or 'ANY'} '{r[0]}'".strip() for r in routes[:8]]
+                parts.append("routes=[" + ", ".join(r_fmt) + "]")
+            if defs and ('models' in rel or 'services' in rel or 'utils' in rel):
+                parts.append("symbols=[" + ", ".join(defs[:10]) + "]")
+            if parts:
+                contract_lines.append(f"  - {rel}: {'; '.join(parts)}")
+        else:
+            exports = re.findall(r"export\s+(?:default\s+)?(?:async\s+)?(?:function|const|class)\s+([a-zA-Z_][a-zA-Z0-9_]*)", src)
+            api_calls = re.findall(r"['\"](/api[^'\"]*|/tasks[^'\"]*)['\"]", src)
+            parts = []
+            if exports:
+                parts.append("exports=[" + ", ".join(exports[:10]) + "]")
+            if api_calls:
+                uniq_apis = list(dict.fromkeys(api_calls))[:8]
+                parts.append("endpoints=[" + ", ".join(uniq_apis) + "]")
+            if parts:
+                contract_lines.append(f"  - {rel}: {'; '.join(parts)}")
+
+    if contract_lines:
+        lines.append("Contracts:")
+        lines.extend(contract_lines[:30])
+
+    return "\n".join(lines)
 
 
 ANALYSIS_PROMPT_TEMPLATE = """You are a DEVAA Repository Analysis Agent. Analyze the following story and ALL repository contexts to build a concrete implementation map.
@@ -202,8 +261,9 @@ class RepoAnalysisAgent(BaseAgent):
         # Map: repo_name -> repo_dir (for cascade detection)
         repo_dir_map = {}
 
-        # Collect repo names for prompt
+        # Collect repo names and compact contracts for prompt
         repo_name_entries = []
+        repo_contract_blocks = []
 
         rag_service = RagService.get_instance()
         query_text = f"Architecture, key modules, endpoints, and models for: {title}\n{description}\n{acceptance_criteria}"
@@ -306,13 +366,15 @@ class RepoAnalysisAgent(BaseAgent):
                 for s in snippets:
                     repo_texts.append(f"[{repo_name}] File: {s['file_path']} (Lines {s['start_line']}-{s['end_line']}) [{s['source']}]\n{s['code']}")
 
-                # ── In-memory file map ───────────────────────────────
+                # ── In-memory file map & compact contract summary ────
+                repo_rel_files = []
                 for root, dirs, files in os.walk(repo_dir):
-                    dirs[:] = [d for d in dirs if d not in ('.git', 'node_modules', 'venv', '__pycache__')]
+                    dirs[:] = [d for d in dirs if d not in ('.git', 'node_modules', 'venv', '.venv', '__pycache__', 'dist', 'build')]
                     for file in files:
                         if file.endswith(('.py', '.js', '.jsx', '.ts', '.tsx', '.json')):
                             file_path = os.path.join(root, file)
                             rel_path = os.path.relpath(file_path, repo_dir).replace('\\', '/')
+                            repo_rel_files.append(rel_path)
                             key = f"[{repo_name}] {rel_path}"
                             try:
                                 with open(file_path, 'r', encoding='utf-8', errors='replace') as fh:
@@ -320,10 +382,17 @@ class RepoAnalysisAgent(BaseAgent):
                             except Exception:
                                 pass
 
+                contract_block = _extract_repo_contracts(repo_name, repo_rel_files, repo_dir)
+                if contract_block:
+                    repo_contract_blocks.append(contract_block)
+
             except Exception as e:
                 self.logger.error(f"Failed to clone/index repo '{repo_name}': {e}")
 
+        repo_contracts_str = "\n\n".join(repo_contract_blocks)
         rag_context = "\n\n".join(repo_texts[:12]) if repo_texts else "No relevant repository context could be loaded."
+        if repo_contracts_str:
+            rag_context = f"{repo_contracts_str}\n\n{rag_context}"
 
         rework_section = ""
         if qa_feedback:
@@ -351,13 +420,7 @@ Focus your analysis on resolving these QA issues:
                 agent_name="RepoAnalysis"
             )
 
-            llm_response = llm_response.strip()
-            if llm_response.startswith("```"):
-                llm_response = llm_response.split("```")[1]
-                if llm_response.startswith("json"):
-                    llm_response = llm_response[4:]
-
-            parsed = json.loads(llm_response)
+            parsed = parse_llm_json(llm_response)
 
             # ── Clarification Trigger ────────────────────────────────
             confidence = parsed.get('confidence', 'high')
@@ -417,7 +480,8 @@ Focus your analysis on resolving these QA issues:
                     "base_collection": target_base_col.name if target_base_col else '',
                     "overlay_collection": target_overlay_col.name if target_overlay_col else '',
                     "reference_collections": reference_collections,
-                    "repo_context_list": repo_name_entries
+                    "repo_context_list": repo_name_entries,
+                    "repo_contracts": repo_contracts_str
                 }
             )
 
