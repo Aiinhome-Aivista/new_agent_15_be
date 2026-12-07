@@ -701,17 +701,18 @@ class Orchestrator:
             )
             evidence_bytes = evidence_md.encode('utf-8')
 
-            # Save evidence.md locally to backend/evidence folder
+            # Save evidence.md via StorageService (local backend/evidence on DEFAULT, or AWS/Azure)
             try:
-                backend_root = os.path.abspath(os.path.join(current_app.root_path, '..'))
-                evidence_dir = os.path.join(backend_root, 'evidence')
-                os.makedirs(evidence_dir, exist_ok=True)
-                local_evidence_path = os.path.join(evidence_dir, evidence_filename)
-                with open(local_evidence_path, 'w', encoding='utf-8') as ef:
-                    ef.write(evidence_md)
-                logger.info(f"[Orchestrator] Saved evidence locally to {local_evidence_path}")
+                from app.services.storage_service import StorageService
+                storage_res = StorageService.save_file(
+                    filename=evidence_filename,
+                    content=evidence_bytes,
+                    subfolder='evidence',
+                    keep_local_copy=True,
+                )
+                logger.info(f"[Orchestrator] Saved evidence via {storage_res['provider']} to {storage_res['location']}")
             except Exception as fe:
-                logger.warning(f"[Orchestrator] Failed to write local evidence file: {fe}")
+                logger.warning(f"[Orchestrator] Failed to write evidence file: {fe}")
 
             log_event(story_id=story_id or 0, workflow_id=workflow_id,
                       agent='BranchPR', level='success',

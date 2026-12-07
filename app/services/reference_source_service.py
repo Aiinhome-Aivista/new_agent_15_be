@@ -50,8 +50,12 @@ class ReferenceSourceService:
         ref_sources = cls._fetch_reference_repo_sources(story, combined_text, workflow_id)
         sources.extend(ref_sources)
 
-        # 4. Index all extracted references into ChromaDB
-        collection_name = f"story_refs_{story_id}"
+        # 4. Index all extracted references into vector DB (model-scoped when non-default)
+        try:
+            from app.services.rag_service import RagService
+            collection_name = RagService.build_reference_collection_name(story_id)
+        except Exception:
+            collection_name = f"story_refs_{story_id}"
         indexed_count = cls._index_to_chromadb(collection_name, sources)
 
         logger.info(
@@ -373,14 +377,11 @@ class ReferenceSourceService:
             from app.services.rag_service import RagService
             rag = RagService.get_instance()
 
-            # Get or create the story refs collection
-            try:
-                collection = rag.client.get_collection(collection_name)
-            except Exception:
-                collection = rag.client.create_collection(
-                    name=collection_name,
-                    metadata={"hnsw:space": "cosine"}
-                )
+            # Get or create the story refs collection (uses active embedding profile)
+            collection = rag.get_or_create_collection(
+                collection_name,
+                metadata={"hnsw:space": "cosine"}
+            )
 
             documents = []
             metadatas = []
@@ -422,16 +423,16 @@ class ReferenceSourceService:
         Query the story reference collection for relevant context.
         Returns list of {text, source_type, filename} dicts.
         """
-        collection_name = f"story_refs_{story_id}"
         try:
             from app.services.rag_service import RagService
             rag = RagService.get_instance()
+            collection_name = RagService.build_reference_collection_name(story_id)
             try:
-                collection = rag.client.get_collection(collection_name)
+                collection = rag.get_collection(collection_name)
             except Exception:
                 return []
 
-            results = collection.query(query_texts=[query], n_results=min(n_results, 10))
+            results = rag._run_collection_query(collection, query_text=query, n_results=min(n_results, 10))
             docs = results.get('documents', [[]])[0]
             metas = results.get('metadatas', [[]])[0]
 

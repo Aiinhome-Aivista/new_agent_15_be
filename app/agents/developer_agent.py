@@ -348,12 +348,16 @@ class DeveloperAgent(BaseAgent):
             story_id=story_id,
             loop_iteration=loop_iteration,
         )
-        run_filepath = os.path.join(llm_context_dir, run_filename)
-        with open(run_filepath, "w", encoding="utf-8") as f:
-            f.write(md_content)
-
-        self.logger.info(f"[DeveloperAgent] Saved LLM context markdown to {run_filepath}")
-        return run_filepath
+        from app.services.storage_service import StorageService
+        save_res = StorageService.save_file(
+            filename=run_filename,
+            content=md_content.encode("utf-8"),
+            subfolder="llm_context",
+            keep_local_copy=True,
+        )
+        resolved_path = save_res.get("local_path") or save_res["location"]
+        self.logger.info(f"[DeveloperAgent] Saved LLM context markdown via {save_res['provider']} to {save_res['location']}")
+        return resolved_path
 
     def _save_prompt_to_scratch(self, *args, **kwargs) -> str:
         """Backward-compatible alias delegating to `_save_llm_context_markdown`."""
@@ -389,8 +393,8 @@ class DeveloperAgent(BaseAgent):
             base_col_name = impl_map.get('base_collection')
             overlay_col_name = impl_map.get('overlay_collection')
 
-            base_col = rag_service.client.get_collection(base_col_name) if base_col_name else None
-            overlay_col = rag_service.client.get_collection(overlay_col_name) if overlay_col_name else None
+            base_col = rag_service.get_collection(base_col_name) if base_col_name else None
+            overlay_col = rag_service.get_collection(overlay_col_name) if overlay_col_name else None
 
             target_files = [f.get('file', '') for f in impl_map.get('files_to_modify', []) if f.get('file')]
             query_dev = f"Functions, routes, schemas, and models for: {' '.join(target_files)} {title} {acceptance_criteria}"
@@ -409,7 +413,7 @@ class DeveloperAgent(BaseAgent):
                 existing_code_section += "\n\nREFERENCE REPOSITORY CONTEXT:\n"
                 for ref_col_name in reference_cols:
                     try:
-                        ref_col = rag_service.client.get_collection(ref_col_name)
+                        ref_col = rag_service.get_collection(ref_col_name)
                         ref_snippets = rag_service.query_hybrid_rag(ref_col, None, query_dev, n_results=3)
                         for s in ref_snippets:
                             existing_code_section += f"\n--- [REFERENCE REPO] FILE: {s['file_path']} (Lines {s['start_line']}-{s['end_line']}) ---\n{s['code']}\n"

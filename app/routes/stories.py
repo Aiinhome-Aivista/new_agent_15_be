@@ -212,15 +212,10 @@ def create_story():
                 logger.warning(f"Failed to create story in Jira: {err_msg}")
                 jira_warning = f"Story saved in DEVAA, but Jira issue creation failed: {err_msg}"
 
-    # Handle Attachments upload to Jira and local tracking
+    # Handle Attachments upload to Jira and local/cloud tracking
     uploaded_attachments = []
     if files:
-        upload_dir = os.path.join(current_app.instance_path, 'uploads', 'stories')
-        try:
-            os.makedirs(upload_dir, exist_ok=True)
-        except Exception:
-            pass
-
+        from app.services.storage_service import StorageService
         for f in files:
             if not f or not f.filename:
                 continue
@@ -228,13 +223,10 @@ def create_story():
             try:
                 content = f.read()
                 f_size = len(content)
-                # Save locally if needed
-                local_fpath = os.path.join(upload_dir, f"{int(time.time())}_{fname}")
                 try:
-                    with open(local_fpath, "wb") as out_f:
-                        out_f.write(content)
+                    StorageService.save_file(f"{int(time.time())}_{fname}", content, subfolder="stories")
                 except Exception as save_err:
-                    logger.warning(f"Could not write local attachment cache: {save_err}")
+                    logger.warning(f"Could not write attachment cache: {save_err}")
 
                 jira_synced = False
                 if jira_key:

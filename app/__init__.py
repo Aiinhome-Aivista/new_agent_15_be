@@ -43,6 +43,21 @@ def create_app(config_class=Config):
         except Exception:
             pass
 
+    if app.config.get("OTEL_ENABLED") and (app.config.get("OTEL_EXPORTER_OTLP_ENDPOINT") or "").strip():
+        try:
+            from opentelemetry import trace
+            from opentelemetry.sdk.resources import Resource
+            from opentelemetry.sdk.trace import TracerProvider
+            from opentelemetry.sdk.trace.export import BatchSpanProcessor
+            from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
+            resource = Resource.create({"service.name": app.config.get("OTEL_SERVICE_NAME", "devaa-backend")})
+            provider = TracerProvider(resource=resource)
+            exporter = OTLPSpanExporter(endpoint=app.config.get("OTEL_EXPORTER_OTLP_ENDPOINT"))
+            provider.add_span_processor(BatchSpanProcessor(exporter))
+            trace.set_tracer_provider(provider)
+        except Exception:
+            pass
+
     @app.route('/health')
     def health_check():
         from app.utils.responses import api_response

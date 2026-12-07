@@ -354,8 +354,8 @@ You MUST specifically confirm whether these previously-rejected issues have been
             base_col_name = impl_map.get('base_collection')
             overlay_col_name = impl_map.get('overlay_collection')
 
-            base_col = rag_service.client.get_collection(base_col_name) if base_col_name else None
-            overlay_col = rag_service.client.get_collection(overlay_col_name) if overlay_col_name else None
+            base_col = rag_service.get_collection(base_col_name) if base_col_name else None
+            overlay_col = rag_service.get_collection(overlay_col_name) if overlay_col_name else None
 
             query_val = f"Verification of criteria: {acceptance_criteria} with changes to {' '.join([c.get('file','') for c in changes])}"
             snippets = rag_service.query_hybrid_rag(base_col, overlay_col, query_val, n_results=5)
